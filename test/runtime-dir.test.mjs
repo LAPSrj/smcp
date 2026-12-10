@@ -8,6 +8,7 @@ import { runtimeDir } from '../src/runtime-dir.mjs';
 
 const ORIG_XDG = process.env.XDG_RUNTIME_DIR;
 const ORIG_TMP = process.env.TMPDIR;
+const ORIG_PROFILE = process.env.SLACK_PROFILE;
 const UID = process.getuid();
 let SANDBOX;
 
@@ -21,6 +22,8 @@ afterEach(() => {
   else process.env.XDG_RUNTIME_DIR = ORIG_XDG;
   if (ORIG_TMP === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = ORIG_TMP;
+  if (ORIG_PROFILE === undefined) delete process.env.SLACK_PROFILE;
+  else process.env.SLACK_PROFILE = ORIG_PROFILE;
   fs.rmSync(SANDBOX, { recursive: true, force: true });
 });
 
@@ -50,5 +53,18 @@ describe('runtimeDir', () => {
     assert.equal(runtimeDir(), path.join(SANDBOX, 'tmp', `slack-mcp-${UID}`));
     process.env.XDG_RUNTIME_DIR = 'relative/dir';
     assert.equal(runtimeDir(), path.join(SANDBOX, 'tmp', `slack-mcp-${UID}`));
+  });
+
+  it('a named profile gets its own folder, and default keeps the base folder', () => {
+    process.env.XDG_RUNTIME_DIR = SANDBOX;
+    delete process.env.SLACK_PROFILE;
+    assert.equal(runtimeDir('default'), path.join(SANDBOX, 'slack-mcp'));
+    assert.equal(runtimeDir('work'), path.join(SANDBOX, 'slack-mcp', 'profiles', 'work'));
+    process.env.SLACK_PROFILE = 'work';
+    assert.equal(runtimeDir(), path.join(SANDBOX, 'slack-mcp', 'profiles', 'work'));
+  });
+
+  it('refuses a profile name that would leave the folder', () => {
+    assert.throws(() => runtimeDir('../x'), /invalid Slack profile/);
   });
 });

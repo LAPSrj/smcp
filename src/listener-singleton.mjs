@@ -9,13 +9,17 @@
 // double-spawns when several MCP boots see a stale heartbeat at once.
 //
 // All files live in the same per-user runtime dir as tokens.env and
-// recent-sends.jsonl: $XDG_RUNTIME_DIR/slack-mcp/ (or /tmp/...-<uid>/).
+// recent-sends.jsonl: $XDG_RUNTIME_DIR/slack-mcp/ (or /tmp/...-<uid>/). Each
+// profile has its own listener, in profiles/<name>/ for a named profile. The
+// profile argument defaults to SLACK_PROFILE, which is how the daemon and the
+// stream binary pick theirs.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { envProfile } from './config.mjs';
 import { runtimeDir } from './runtime-dir.mjs';
 
 export const HEARTBEAT_TTL_MS = 30_000;
@@ -28,36 +32,36 @@ const __filename = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = path.resolve(path.dirname(__filename), '..');
 export const SINGLETON_LISTENER_PATH = path.join(PACKAGE_ROOT, 'scripts', 'slack-listen.mjs');
 
-export function heartbeatPath() { return path.join(runtimeDir(), 'listener.heartbeat'); }
-export function pidFilePath() { return path.join(runtimeDir(), 'listener.pid'); }
-export function spawnLockPath() { return path.join(runtimeDir(), 'listener.spawn.lock'); }
-export function listenerLogPath() { return path.join(runtimeDir(), 'listener.log'); }
-export function eventsPath() { return path.join(runtimeDir(), 'events.jsonl'); }
-export function eventsRotatedPath() { return path.join(runtimeDir(), 'events.1.jsonl'); }
-export function streamHeartbeatDir() { return path.join(runtimeDir(), 'stream-heartbeats'); }
+export function heartbeatPath(profile) { return path.join(runtimeDir(profile), 'listener.heartbeat'); }
+export function pidFilePath(profile) { return path.join(runtimeDir(profile), 'listener.pid'); }
+export function spawnLockPath(profile) { return path.join(runtimeDir(profile), 'listener.spawn.lock'); }
+export function listenerLogPath(profile) { return path.join(runtimeDir(profile), 'listener.log'); }
+export function eventsPath(profile) { return path.join(runtimeDir(profile), 'events.jsonl'); }
+export function eventsRotatedPath(profile) { return path.join(runtimeDir(profile), 'events.1.jsonl'); }
+export function streamHeartbeatDir(profile) { return path.join(runtimeDir(profile), 'stream-heartbeats'); }
 
-function ensureDir() {
-  fs.mkdirSync(runtimeDir(), { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(runtimeDir(), 0o700); } catch (_) { /* best effort */ }
+function ensureDir(profile) {
+  fs.mkdirSync(runtimeDir(profile), { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(runtimeDir(profile), 0o700); } catch (_) { /* best effort */ }
 }
 
-export function heartbeatAgeMs() {
+export function heartbeatAgeMs(profile) {
   try {
-    const st = fs.statSync(heartbeatPath());
+    const st = fs.statSync(heartbeatPath(profile));
     // A newly created file's mtimeMs keeps sub-ms precision while Date.now()
     // is truncated, so the raw difference can be slightly negative.
     return Math.max(0, Date.now() - st.mtimeMs);
   } catch (_) { return null; }
 }
 
-export function singletonAlive() {
-  const age = heartbeatAgeMs();
+export function singletonAlive(profile) {
+  const age = heartbeatAgeMs(profile);
   return age !== null && age < HEARTBEAT_TTL_MS;
 }
 
-export function singletonPid() {
+export function singletonPid(profile) {
   try {
-    const raw = fs.readFileSync(pidFilePath(), 'utf8');
+    const raw = fs.readFileSync(pidFilePath(profile), 'utf8');
     const pid = parseInt(raw.trim(), 10);
     return Number.isFinite(pid) && pid > 0 ? pid : null;
   } catch (_) { return null; }
@@ -67,13 +71,13 @@ async function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForHeartbeat(ttlMs) {
+async function waitForHeartbeat(ttlMs, profile) {
   const deadline = Date.now() + ttlMs;
   while (Date.now() < deadline) {
-    if (singletonAlive()) return true;
+    if (singletonAlive(profile)) return true;
     await sleep(HEARTBEAT_POLL_MS);
   }
-  return singletonAlive();
+  return singletonAlive(profile);
 }
 
 // Looper kills every process whose environment has LOOPER_RUN=<id> when that
@@ -89,14 +93,14 @@ export function listenerEnv(extra = {}) {
 // Best-effort detached spawn. logFd is opened append-mode so the daemon's
 // stderr/stdout land in listener.log. The spawning process must close its
 // own copy after spawn returns — child inherits its own fd.
-function spawnDetached({ singletonPath, env }) {
-  ensureDir();
-  const logFd = fs.openSync(listenerLogPath(), 'a', 0o600);
+function spawnDetached({ singletonPath, env, profile }) {
+  ensureDir(profile);
+  const logFd = fs.openSync(listenerLogPath(profile), 'a', 0o600);
   try {
     const child = spawn(process.execPath, [singletonPath], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
-      env: listenerEnv(env),
+      env: listenerEnv({ ...env, SLACK_PROFILE: profile ?? envProfile() }),
     });
     child.unref();
     return child.pid;
@@ -107,10 +111,10 @@ function spawnDetached({ singletonPath, env }) {
 
 // Acquire a short-lived O_EXCL lock on spawn.lock. Returns the fd on
 // success or null on contention. Callers MUST close + unlink in a finally.
-function tryAcquireSpawnLock() {
+function tryAcquireSpawnLock(profile) {
   try {
     return fs.openSync(
-      spawnLockPath(),
+      spawnLockPath(profile),
       fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
       0o600,
     );
@@ -120,11 +124,11 @@ function tryAcquireSpawnLock() {
   }
 }
 
-function releaseSpawnLock(fd) {
+function releaseSpawnLock(fd, profile) {
   if (fd !== null && fd !== undefined) {
     try { fs.closeSync(fd); } catch (_) { /* best effort */ }
   }
-  try { fs.unlinkSync(spawnLockPath()); } catch (_) { /* best effort */ }
+  try { fs.unlinkSync(spawnLockPath(profile)); } catch (_) { /* best effort */ }
 }
 
 // Ensures a singleton slack-listen daemon is running. Returns:
@@ -136,25 +140,26 @@ function releaseSpawnLock(fd) {
 //   singletonPath: override the default listener path (tests only).
 //   env: extra env vars to pass to the spawned child (e.g. SLACK_USER_TOKEN
 //        when caller has them; otherwise child inherits via process.env).
-export async function ensureRunning({ singletonPath = SINGLETON_LISTENER_PATH, env = {} } = {}) {
-  ensureDir();
+//   profile: whose listener (default: SLACK_PROFILE, else "default").
+export async function ensureRunning({ singletonPath = SINGLETON_LISTENER_PATH, env = {}, profile } = {}) {
+  ensureDir(profile);
 
-  if (singletonAlive()) {
-    return { alreadyRunning: true, pid: singletonPid(), heartbeat_age_ms: heartbeatAgeMs() };
+  if (singletonAlive(profile)) {
+    return { alreadyRunning: true, pid: singletonPid(profile), heartbeat_age_ms: heartbeatAgeMs(profile) };
   }
 
-  let lockFd = tryAcquireSpawnLock();
+  let lockFd = tryAcquireSpawnLock(profile);
   if (lockFd === null) {
     // Concurrent spawn in flight — wait for the winner's heartbeat.
-    if (await waitForHeartbeat(SPAWN_LOCK_TIMEOUT_MS)) {
+    if (await waitForHeartbeat(SPAWN_LOCK_TIMEOUT_MS, profile)) {
       return {
-        alreadyRunning: true, pid: singletonPid(),
-        heartbeat_age_ms: heartbeatAgeMs(), spawnedByPeer: true,
+        alreadyRunning: true, pid: singletonPid(profile),
+        heartbeat_age_ms: heartbeatAgeMs(profile), spawnedByPeer: true,
       };
     }
     // Spawn lock is stuck (peer crashed before posting heartbeat). Reclaim.
-    try { fs.unlinkSync(spawnLockPath()); } catch (_) { /* best effort */ }
-    lockFd = tryAcquireSpawnLock();
+    try { fs.unlinkSync(spawnLockPath(profile)); } catch (_) { /* best effort */ }
+    lockFd = tryAcquireSpawnLock(profile);
     if (lockFd === null) {
       return { error: 'spawn_lock_contention' };
     }
@@ -164,22 +169,22 @@ export async function ensureRunning({ singletonPath = SINGLETON_LISTENER_PATH, e
     fs.writeSync(lockFd, `${process.pid}\n${Date.now()}\n`);
     // Last-chance recheck — singleton may have come up between our liveness
     // check and lock acquisition.
-    if (singletonAlive()) {
+    if (singletonAlive(profile)) {
       return {
-        alreadyRunning: true, pid: singletonPid(),
-        heartbeat_age_ms: heartbeatAgeMs(),
+        alreadyRunning: true, pid: singletonPid(profile),
+        heartbeat_age_ms: heartbeatAgeMs(profile),
       };
     }
-    const childPid = spawnDetached({ singletonPath, env });
-    const ok = await waitForHeartbeat(FIRST_HEARTBEAT_WAIT_MS);
+    const childPid = spawnDetached({ singletonPath, env, profile });
+    const ok = await waitForHeartbeat(FIRST_HEARTBEAT_WAIT_MS, profile);
     return {
       spawned: true,
-      pid: singletonPid() ?? childPid,
-      heartbeat_age_ms: heartbeatAgeMs(),
+      pid: singletonPid(profile) ?? childPid,
+      heartbeat_age_ms: heartbeatAgeMs(profile),
       ...(ok ? {} : { warning: 'no_heartbeat_within_first_attempt' }),
     };
   } finally {
-    releaseSpawnLock(lockFd);
+    releaseSpawnLock(lockFd, profile);
   }
 }
 

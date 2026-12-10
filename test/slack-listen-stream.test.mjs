@@ -37,7 +37,7 @@ describe('parseArgs', () => {
     const flags = mod.parseArgs(['node', 'stream.mjs']);
     assert.deepEqual(flags, {
       watchSelf: false, includeSubtypes: false,
-      channel: null, thread: null, eventsFile: null,
+      channel: null, thread: null, eventsFile: null, profile: null,
     });
   });
 
@@ -63,6 +63,14 @@ describe('parseArgs', () => {
     assert.equal(flags.channel, 'C0123');
     assert.equal(flags.thread, '1234.5678');
     assert.equal(flags.eventsFile, '/tmp/events.jsonl');
+  });
+});
+
+describe('parseArgs --profile', () => {
+  it('--profile names the profile whose listener to follow', () => {
+    const flags = mod.parseArgs(['node', 'stream.mjs', '--profile', 'work', '--channel', 'C1']);
+    assert.equal(flags.profile, 'work');
+    assert.equal(flags.channel, 'C1');
   });
 });
 

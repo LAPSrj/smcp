@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "slack": {
+      "command": "node",
+      "args": ["/path/to/smcp/src/server.mjs"]
+    }
+  }
+}

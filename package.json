@@ -26,6 +26,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "cli": "node src/server.mjs",
     "listen": "node scripts/slack-listen.mjs",
     "test": "node --test 'test/**/*.test.mjs'"
   },

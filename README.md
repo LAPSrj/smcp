@@ -1,4 +1,4 @@
-# slack-mcp
+# smcp
 
 **Let your AI coding agents talk to you on Slack — as you.**
 
@@ -8,7 +8,9 @@ working for. Your agent posts in your real Slack channels and DMs, attaches
 screenshots and generated files, reads replies, and responds in-thread — all
 under your user account. Pair it with the included Socket Mode listener and
 Claude Code's `Monitor` tool, and the agent gets pushed each inbound message
-as it arrives, so it can keep going while you're away from your laptop.
+as it arrives, so it can keep going while you're away from your laptop. Every tool also runs from the shell as a CLI.
+
+## Design
 
 What that buys you:
 
@@ -34,7 +36,7 @@ slack_send({ target: "@me", text: "PR ready — preview attached", file_paths: [
 slack_send({ target: "C012345", thread_ts: "...", text: "shipped at abc1234" })
 ```
 
-## Why a separate MCP for this
+### Why a separate MCP for this
 
 The default `mcp__claude_ai_Slack__*` connector can't upload files, and the
 Google Drive MCP's `create_file` breaks on binary uploads above ~10K base64
@@ -44,7 +46,7 @@ stuck. This server fills that gap by going through a Slack **user** OAuth
 token (`xoxp-`), so posts land as you — in real channels and DMs — with
 files actually attached.
 
-## Posting as a bot
+### Posting as a bot
 
 With an optional bot token (`xoxb-`, from the same Slack app), `slack_send`
 and `slack_edit` try the bot first, so messages show up under the app's own
@@ -76,7 +78,283 @@ text posts (needs `chat:write.customize`). Slack ignores them on file
 uploads, which always show the app's own name and icon. Leave them unset to
 use the name and icon from the app's Basic Information page.
 
+### Footer
+
+Every message posted as you gets a footer so recipients can tell it came
+through automation. It is a context block, the small grey line under the
+message that Slack's own MCP uses for "Sent using Claude":
+
+```
+your message text
+Sent using L.E.O
+```
+
+The name is the app's name from its Basic Information page, read once with
+`bots.info` through the bot token's `bot_id`. Without a bot token, the
+footer says "Sent using AI". Override or disable it via env:
+
+- `SLACK_SEND_FOOTER="*Sent using* Claude"`: custom footer text (Slack mrkdwn)
+- `SLACK_SEND_FOOTER=""`: no footer
+
+The footer is only added when the caller-supplied text is non-empty (so
+file-only uploads with no caption stay caption-less). `slack_edit` adds it
+again, so editing doesn't remove it.
+
+A Markdown message with the footer is sent as a `markdown` block, which
+Slack converts to rich text. Its `text`, which Slack shows in notifications
+and screen readers, is the same Markdown converted to Slack's mrkdwn with
+[marked](https://marked.js.org/)'s parser, plus the footer. Mentions
+(`<@U…>`, `<#C…>`, `<!here>`) and `<url|text>` links are kept as they
+are. A `format: "mrkdwn"` message is sent as section blocks, split at line
+breaks every 3000 characters (Slack's limit per section), and its `text` is
+the original text plus the footer.
+
+#### Agent signature
+
+Both `slack_send` and `slack_edit` accept an optional `agent_signature` string.
+If set, it is added in parentheses at the end of the footer:
+
+```
+your message text
+Sent using L.E.O (Claude Code)
+```
+
+This is opt-in, so agents that want to identify themselves can. If
+`SLACK_SEND_FOOTER` is empty, the signature is also suppressed (no footer
+at all).
+
+> Note: Slack already shows the app's name in the sidebar preview of a post
+> made as you, but not in the message itself, so the footer is what
+> recipients see in the conversation. Posts made as the bot (see §Posting as
+> a bot) show the bot's name and the APP badge, so they get no footer and
+> `agent_signature` is ignored for them.
+
+### Accounts and setup
+
+The server starts without tokens. Until the user token is set, every tool
+answers with the commands that set it, and it reads the token files on every
+call, so a token written later works without a restart. `whoami` shows the
+user, workspace and bot the tokens reach.
+
+Each Slack account is a profile with its own user, bot and app token files.
+With one profile the tools look as they always did. With several, every tool
+takes a required `account` parameter listing the profile names, and each
+result starts with `Account: <name>`, unless the server's `env` block picks
+one with `SLACK_PROFILE`. Adding or removing a profile updates the tools
+without a restart. See [Credentials](#credentials).
+
+### Listener (singleton + per-agent stream)
+
+The listener is split into two pieces:
+
+1. **Singleton daemon** — `scripts/slack-listen.mjs`. One per machine and
+   profile. Owns the Slack Socket Mode connection, dedups echoes of our own
+   `slack_send` / `slack_edit` posts (as you or as the bot), drops a message
+   Slack delivers twice (once for the user and once for the bot
+   subscription), and appends shaped+enriched events to `events.jsonl`.
+   With a bot token it marks the bot's own posts `is_self: true`, so the
+   self filter treats them like yours. A post of ours that isn't in
+   `recent-sends.jsonl` yet is checked again 6 s later, because a file
+   send is recorded only after its ts is found in history; so self events
+   reach `--watch-self` consumers about 6 s late. Spawned automatically when the MCP server boots or
+   when any per-agent stream binary boots — `ensureRunning()` is idempotent
+   and race-safe (concurrent boots only produce one daemon).
+2. **Per-agent stream binary** — `scripts/slack-listen-stream.mjs`. One
+   process per `Monitor` invocation. Tails `events.jsonl` (rotation-aware
+   via inode tracking), applies the agent's filters (`--watch-self` /
+   `--no-self` / `--channel` / `--thread` / `--include-subtypes`), and
+   writes survivors to stdout. No Socket Mode connection of its own.
+
+**Why this shape:** Slack Socket Mode load-balances events across all
+WebSocket clients connected with the same App token. The previous
+per-tab-listener design meant N MCP tabs → events sharded ~1/N, so each
+agent saw only its fraction. Worse, orphan listeners from crashed sessions
+held shares forever and silently stole events from live ones. The singleton
+collapses everything to one WebSocket, so every event hits the one consumer
+that fans out via `events.jsonl`.
+
+#### Calling it from a session
+
+Easiest path: ask the MCP for the invocation.
+
+```
+slack_listen_instructions({ watch_self: true, channel: "C012345" })
+  → {
+    monitor: {
+      command: "node <…>/scripts/slack-listen-stream.mjs --watch-self --channel C012345",
+      description: "Slack",
+      persistent: true,
+      timeout_ms: 3600000,
+    },
+    singleton: { alive: true, pid: 12345, heartbeat_age_ms: 4, … },
+    …
+  }
+```
+
+Pass the returned `monitor` object straight into Claude Code's `Monitor` tool.
+Each stdout line is one shaped JSON event:
+
+```json
+{
+  "ts": "1715000000.123456",
+  "channel": "C0123456789",
+  "channel_name": "#general",
+  "user": "U0123456789",
+  "user_name": "alice",
+  "user_real_name": "Alice Example",
+  "is_self": false,
+  "text": "hi there",
+  "thread_ts": null,
+  "subtype": null,
+  "bot_id": null,
+  "files": [{ "id": "F…", "name": "foo.png", "mimetype": "image/png", "url": "https://files.slack.com/…" }]
+}
+```
+
+A click on a `slack_send` button arrives as the same shape with `kind:
+"button_click"`, the message's `ts` and `channel` (so `--channel` and
+`--thread` filter clicks the way they filter replies), the clicker as
+`user`, `text` like `clicked "Approve"`, and these extra fields:
+
+```json
+{
+  "kind": "button_click",
+  "action_id": "approve",
+  "value": "deploy-42",
+  "form": { "note": "Fixes the login bug", "env": "production", "when": null }
+}
+```
+
+Clicks pass without `--watch-self`, because the human's own clicks are the
+ones an agent usually waits for.
+
+Synthetic events for stream-health detection appear as
+`{"event":"slack_connected","at":<ms>}` and `{"event":"slack_disconnected","at":<ms>,"error":…}` —
+these always pass through any filter so consumers can detect gaps.
+
+#### Run directly (debugging)
+
+```bash
+# Run the singleton manually (it will refuse to start a second one — heartbeat check):
+SLACK_USER_TOKEN=xoxp-… SLACK_APP_TOKEN=xapp-… node scripts/slack-listen.mjs
+
+# Tail it via the stream binary in another shell:
+node scripts/slack-listen-stream.mjs --watch-self
+```
+
+To bring up the singleton without writing your own command, just call
+`slack_listen_instructions()` once — the MCP server ensures it on each call.
+
+#### Runtime files
+
+All under `$XDG_RUNTIME_DIR/slack-mcp/` (or `/tmp/slack-mcp-<uid>/`
+if `XDG_RUNTIME_DIR` is unset), parent dir `0700`, every file `0600`.
+
+| File | Owner | Purpose |
+|---|---|---|
+| `tokens.env` | MCP server | Tokens for the singleton (Monitor strips child env; this is the fallback) |
+| `recent-sends.jsonl` | MCP servers (shared) | Echo-suppression. Each successful `slack_send`/`slack_edit` appends `{ts,channel,sent_at}`; singleton drops matching events before they reach `events.jsonl`. TTL 5 min. |
+| `ephemeral-forms.jsonl` | MCP servers (shared) | Each ephemeral `slack_send` with buttons or a form, so the singleton can replace it after a click (Slack leaves the message out of the click). Kept a day. |
+| `listener.heartbeat` | Singleton | mtime touched every 10s; ensureRunning treats >30s as dead |
+| `listener.pid` | Singleton | Diagnostic — current singleton's pid |
+| `listener.spawn.lock` | ensureRunning | O_EXCL ephemeral lock during spawn; prevents concurrent double-spawn |
+| `listener.log` | Singleton | Singleton's stderr (boot, errors, rotation events) |
+| `events.jsonl` | Singleton | Append-only event stream consumed by stream binaries. Rotated to `events.1.jsonl` at 5 MB (two-segment scheme) |
+| `events.1.jsonl` | Singleton | Previous segment; transparently followed by in-flight stream binaries via inode tracking |
+| `stream-heartbeats/<pid>.heartbeat` | Stream binaries | One per active subscriber; diagnostic only |
+
+A named profile has its own listener, with the same files in
+`profiles/<name>/` under that folder. `slack_listen_instructions` and
+`reply_watch` add `--profile <name>` to the stream command for it, because
+`Monitor` starts the command without the server's env. The default
+profile's command has no `--profile`, so it is the same as before profiles.
+
+#### Permission UX
+
+Grant `Bash` permission once for the named stream binary:
+
+```
+node /path/to/smcp/scripts/slack-listen-stream.mjs *
+```
+
+(Wildcard covers all filter combinations.) Every agent's `Monitor` call
+from `slack_listen_instructions()` matches this pattern — no per-call
+permission prompts.
+
+#### Watch-self caveat (Slack platform)
+
+`watch_self: true` toggles whether the stream binary surfaces events
+where `is_self: true` (the token-holder authored them). It does NOT
+change what Slack delivers over Socket Mode. Empirically (2026-05-25),
+user-token Socket Mode does NOT reliably deliver `message.im` events
+authored by the token-holder via the Slack client — so a self-typed
+DM may not arrive regardless of this flag. File-share events from
+the same user DO arrive. Behavior in `message.channels` /
+`message.mpim` / `message.groups` is unclear; treat watch-self as
+"do not filter" rather than "guarantee delivery." Echoes of our own
+`slack_send` are always suppressed at the singleton level before they
+reach the stream binary, so you never see your own posts come back.
+
+#### Token handoff (Monitor strips env)
+
+Monitor spawns child processes with a stripped environment, so a
+Monitor-launched stream binary does **not** inherit `SLACK_USER_TOKEN` /
+`SLACK_APP_TOKEN` from the session. The stream binary doesn't need them
+directly (it just reads `events.jsonl`), but it does spawn the singleton
+on first boot — and the singleton DOES need them. The MCP server writes
+its tokens to `tokens.env` at startup so the singleton can read them as
+an env-stripped child. If the tokens are in their files under
+`~/.config/slack-mcp/`, the singleton reads them from there first.
+
+- **Path**: `$XDG_RUNTIME_DIR/slack-mcp/tokens.env` (`profiles/<name>/tokens.env` for a named profile)
+- **Mode**: file `0600`, parent dir `0700`. On a logged-in Linux session
+  `$XDG_RUNTIME_DIR` is itself a `0700` tmpfs that gets cleared at logout.
+- **Format**: dotenv-style `KEY=value` lines.
+- **Precedence**: `process.env` wins. If you set the env vars in the
+  spawning shell, the file is never read.
+
+`slack_listen_instructions()` surfaces `runtime_tokens_path` and
+`runtime_tokens_file_present` so an agent debugging a "tokens missing"
+error can see whether the file is where it expects.
+
+> Threat model: this protects against unrelated processes on the same
+> machine snooping `ps`/`environ`. It does **not** protect against another
+> process running as the same user — but at that point the attacker can
+> read `~/.claude.json` directly anyway.
+
+### Notes and limits
+
+- `files_upload_v2` requires channel **IDs**, not names — the resolver always
+  produces an ID before calling it.
+- The token holder must be a member of the channel they're posting into.
+  For private channels, invite yourself first, and invite the bot too if it
+  should post there as itself.
+- The channel and user lists behind name lookups are refetched every 10
+  minutes, and sooner when a name isn't found, so a new channel can be
+  addressed by name without restarting the server. A name that resolved
+  once keeps its ID for the server's lifetime.
+- This MCP has no reactions, canvases or drafts. Use the
+  `mcp__claude_ai_Slack__*` connector for those.
+
 ## Tools
+
+| Tool | Description |
+|---|---|
+| `slack_send` | Send a message as the bot or as you, with files, buttons, a form or a poll, now, scheduled, or visible to one person |
+| `slack_edit` | Edit a message the bot or you posted |
+| `slack_history` | Read a conversation, or a whole thread |
+| `slack_mark_read` | Move your read position forward |
+| `slack_listen_instructions` | Get the `Monitor` command for the event stream |
+| `slack_file_download` | Download a Slack file to disk |
+| `slack_resolve` | Find channels and people, or one person's profile |
+| `slack_search` | Search messages or files |
+| `slack_delete` | Delete a message or cancel a scheduled one, after you type the authorization sentence |
+| `slack_scheduled` | List scheduled messages |
+| `slack_unreads` | List conversations with unread messages |
+| `slack_set_status` | Set your status, presence or Do Not Disturb |
+| `whoami` | Show the user, workspace, bot and app token the setup reaches |
+
+With several profiles, every tool also takes `account` (see [Credentials](#credentials)).
 
 ### `slack_send`
 
@@ -114,7 +392,7 @@ slack_send(
 - email address
 - bare string (searches both channels and users)
 
-…or an **array of 2-8 user references** — in which case slack-mcp opens an
+…or an **array of 2-8 user references** — in which case the server opens an
 MPIM (group DM) for that user set via `conversations.open` and posts to the
 returned channel. Each element must resolve to a user; mixing in a channel
 ref returns `not_a_user`. Self is silently dropped (Slack auto-includes the
@@ -370,7 +648,7 @@ slack_listen_instructions(
 ```
 
 Returns the `Monitor()` parameters needed to consume the Slack event stream.
-The architecture has two pieces: ONE singleton listener daemon per machine
+The architecture has two pieces: ONE singleton listener daemon per machine (per profile, when there are several)
 owns the Slack Socket Mode connection and writes shaped events to
 `events.jsonl`; each agent's `Monitor` invokes a per-agent stream binary
 (`scripts/slack-listen-stream.mjs`) that tails+filters that file. The MCP
@@ -526,9 +804,53 @@ listed under `errors` and the others still apply. If every part fails, the
 call returns an error. `slack_resolve("@me", profile: true)` shows the
 current status and presence.
 
+### `whoami`
+
+```ts
+whoami()
+  → text: User, Workspace, Bot, App token and Profile lines
+```
+
+Calls `auth.test` with the user token, and with the bot token when there is
+one, and shows what they reached:
+
+```
+User: @pat (U0000000001)
+Workspace: Acme (T0000000001), https://acme.slack.com/
+Bot: @orion (U0000000002); sends and edits try it first
+App token: set, so the listener can connect
+Profile: default
+```
+
 ## Setup
 
-### 1. Create the Slack app
+### Prerequisites
+
+- Node ≥ 20.12
+- A Slack workspace where you can create and install an app
+
+### Install & build
+
+```bash
+git clone https://github.com/LAPSrj/smcp.git
+cd smcp
+npm install
+```
+
+There is no build step. `src/server.mjs` is both the MCP server (no
+arguments, stdio transport) and the CLI (any arguments).
+
+### Credentials
+
+smcp uses the tokens Slack shows on your app's **OAuth & Permissions** page
+after you install it, instead of an OAuth login flow. Slack's tokens don't
+expire unless the app turns on token rotation, which this setup doesn't, so
+you set them up once and there's no login to repeat. The user token
+(`xoxp-`) is required because messages must come from you. The bot token
+(`xoxb-`) is optional, and the app token (`xapp-`) is only for the
+listener.
+
+#### Create the Slack app
 
 1. Go to https://api.slack.com/apps → **Create New App** → **From scratch**.
    Name it (e.g. `claude-self`) and pick the target workspace.
@@ -566,7 +888,7 @@ current status and presence.
    was added this way, the existing `xoxp-…` token stayed valid and gained the
    new scope (check the `x-oauth-scopes` header of `auth.test`). If the token
    shown on the OAuth page does change, copy the new one into
-   `SLACK_USER_TOKEN`.
+   the user token.
    For the optional bot (see §Posting as a bot), also add under **Bot Token
    Scopes**:
    - `chat:write`
@@ -597,246 +919,170 @@ current status and presence.
 6. For private channels you want the MCP to post into, manually invite your
    user (the token holder is you).
 
-### 2. Install dependencies
+#### Save the tokens
+
+Each token resolves from the first source that has it:
+
+1. The environment variable (`SLACK_USER_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`)
+2. Its `_FILE` variable (a path to a file holding the token)
+3. The file in `~/.config/slack-mcp/` (`user-token`, `app-token`, `bot-token`, mode `0600`)
+
+The recommended setup is to write the files once:
 
 ```bash
-cd <repo-path>
-npm install
+mkdir -p -m 700 ~/.config/slack-mcp
+install -m 600 /dev/stdin ~/.config/slack-mcp/user-token   # paste the xoxp-… token, press Enter, then Ctrl-D
+install -m 600 /dev/stdin ~/.config/slack-mcp/app-token    # the xapp-… token, for the listener
+install -m 600 /dev/stdin ~/.config/slack-mcp/bot-token    # the xoxb-… token, optional
 ```
 
-Requires Node ≥ 20.12. `<repo-path>` is wherever you cloned this repo; substitute
-its absolute path in the snippets below.
+`install` reads the token from the terminal until Ctrl-D ends the input, so
+the token stays out of the command line and the shell history, and the file
+is mode `0600` from the start. Or put the tokens in the `env` block of your
+gitignored `.mcp.json`. No `.env` file is read.
 
-### 3. Configure environment
+Until the user token is set, the server still starts, and every tool answers
+with the commands above. It reads the files on every call, so you don't need
+to restart it after writing them.
 
-Put the two tokens in one of these places. The server and the listener check
-them in this order and use the first one that has a token:
+#### Several Slack accounts
 
-1. The `env` block of the MCP server config (next step).
-2. A `.env` file in the repo root: copy `.env.example` to `.env` and fill it
-   in. It can also set `SLACK_SEND_FOOTER` and the other optional settings.
-3. One file per token under `~/.config/slack-mcp/`, the same layout the
-   Kinsta and BugHerd MCPs use. Then the MCP config doesn't need an `env`
-   block at all:
+Give each account a profile name and write its token files with the name as
+a suffix. The files without a suffix are the profile `default`, so an
+existing setup keeps working as it is.
 
-   ```bash
-   mkdir -p -m 700 ~/.config/slack-mcp
-   install -m 600 /dev/null ~/.config/slack-mcp/user-token
-   install -m 600 /dev/null ~/.config/slack-mcp/app-token
-   install -m 600 /dev/null ~/.config/slack-mcp/bot-token   # optional
-   # then paste xoxp-… into user-token, xapp-… into app-token and xoxb-… into bot-token
-   ```
+```bash
+install -m 600 /dev/stdin ~/.config/slack-mcp/user-token-northwind   # paste the xoxp-… token, press Enter, then Ctrl-D
+install -m 600 /dev/stdin ~/.config/slack-mcp/app-token-northwind
+install -m 600 /dev/stdin ~/.config/slack-mcp/bot-token-northwind
+```
 
-   Set `SLACK_USER_TOKEN_FILE`, `SLACK_APP_TOKEN_FILE` or
-   `SLACK_BOT_TOKEN_FILE` to read a token from a different path.
+A profile exists when its `user-token` file does. When more than one exists,
+every tool takes a required `account` parameter that lists the profile names,
+and each result starts with the account it used. To tie a server to one
+account instead, set `SLACK_PROFILE` in its `env` block. Setting any token
+there (`SLACK_USER_TOKEN`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, or their
+`_FILE` variables) also ties the server to one account, the profile
+`default` unless `SLACK_PROFILE` names another, so an env token never
+applies to every profile. The server watches the config folder, so adding
+or removing a profile updates the tools without a restart.
 
-### 4. Register the MCP server
+Hooks and permission rules match tool names, which don't change with the
+account, so set `SLACK_PROFILE` in the `env` block when the account decides
+what an agent may post. Each profile with an app token gets its own listener.
+Socket Mode splits events between connections that share an app token, so
+give each profile its own Slack app.
 
-Add to `~/.claude/settings.json` under `mcpServers` (leave out `env` if the
-tokens are in `.env` or `~/.config/slack-mcp/`):
+### Add to an MCP client
 
 ```json
 {
   "mcpServers": {
     "slack": {
       "command": "node",
-      "args": ["<repo-path>/src/server.mjs"],
-      "env": {
-        "SLACK_USER_TOKEN": "xoxp-…",
-        "SLACK_APP_TOKEN": "xapp-…"
-      }
+      "args": ["/path/to/smcp/src/server.mjs"]
     }
   }
 }
 ```
 
-Then restart Claude Code. Tools appear as `mcp__slack__slack_send`, etc.
-
-> `SLACK_APP_TOKEN` is used by the listener, not the MCP server itself. The
-> server still needs to find it, because it publishes both tokens to a runtime
-> file (see §Listener) that the listener reads when Monitor starts it with an
-> empty env and the tokens are only in the MCP config.
-
-### 5. Use it from a session
+The server key is `slack`, so the tools are `mcp__slack__slack_send`,
+`mcp__slack__whoami` and so on. Restart Claude Code after adding it, then
+check the setup:
 
 ```
-mcp__slack__slack_send({ target: "@alex", text: "test", file_paths: ["/tmp/foo.png"] })
+mcp__slack__whoami()
+mcp__slack__slack_send({ target: "@pat", text: "test", file_paths: ["/tmp/foo.png"] })
 ```
 
-## Listener (singleton + per-agent stream)
+> `SLACK_APP_TOKEN` is used by the listener, not the MCP server itself. When
+> the tokens are only in the `env` block, the server publishes them to a
+> runtime file (see the listener's token handoff) that the listener reads
+> when Monitor starts it with an empty env.
 
-The listener is split into two pieces:
-
-1. **Singleton daemon** — `scripts/slack-listen.mjs`. One per machine + user
-   token. Owns the Slack Socket Mode connection, dedups echoes of our own
-   `slack_send` / `slack_edit` posts (as you or as the bot), drops a message
-   Slack delivers twice (once for the user and once for the bot
-   subscription), and appends shaped+enriched events to `events.jsonl`.
-   With a bot token it marks the bot's own posts `is_self: true`, so the
-   self filter treats them like yours. A post of ours that isn't in
-   `recent-sends.jsonl` yet is checked again 6 s later, because a file
-   send is recorded only after its ts is found in history; so self events
-   reach `--watch-self` consumers about 6 s late. Spawned automatically when the MCP server boots or
-   when any per-agent stream binary boots — `ensureRunning()` is idempotent
-   and race-safe (concurrent boots only produce one daemon).
-2. **Per-agent stream binary** — `scripts/slack-listen-stream.mjs`. One
-   process per `Monitor` invocation. Tails `events.jsonl` (rotation-aware
-   via inode tracking), applies the agent's filters (`--watch-self` /
-   `--no-self` / `--channel` / `--thread` / `--include-subtypes`), and
-   writes survivors to stdout. No Socket Mode connection of its own.
-
-**Why this shape:** Slack Socket Mode load-balances events across all
-WebSocket clients connected with the same App token. The previous
-per-tab-listener design meant N MCP tabs → events sharded ~1/N, so each
-agent saw only its fraction. Worse, orphan listeners from crashed sessions
-held shares forever and silently stole events from live ones. The singleton
-collapses everything to one WebSocket, so every event hits the one consumer
-that fans out via `events.jsonl`.
-
-### Calling it from a session
-
-Easiest path: ask the MCP for the invocation.
-
-```
-slack_listen_instructions({ watch_self: true, channel: "C012345" })
-  → {
-    monitor: {
-      command: "node <…>/scripts/slack-listen-stream.mjs --watch-self --channel C012345",
-      description: "Slack",
-      persistent: true,
-      timeout_ms: 3600000,
-    },
-    singleton: { alive: true, pid: 12345, heartbeat_age_ms: 4, … },
-    …
-  }
-```
-
-Pass the returned `monitor` object straight into Claude Code's `Monitor` tool.
-Each stdout line is one shaped JSON event:
-
-```json
-{
-  "ts": "1715000000.123456",
-  "channel": "C0123456789",
-  "channel_name": "#general",
-  "user": "U0123456789",
-  "user_name": "alice",
-  "user_real_name": "Alice Example",
-  "is_self": false,
-  "text": "hi there",
-  "thread_ts": null,
-  "subtype": null,
-  "bot_id": null,
-  "files": [{ "id": "F…", "name": "foo.png", "mimetype": "image/png", "url": "https://files.slack.com/…" }]
-}
-```
-
-A click on a `slack_send` button arrives as the same shape with `kind:
-"button_click"`, the message's `ts` and `channel` (so `--channel` and
-`--thread` filter clicks the way they filter replies), the clicker as
-`user`, `text` like `clicked "Approve"`, and these extra fields:
-
-```json
-{
-  "kind": "button_click",
-  "action_id": "approve",
-  "value": "deploy-42",
-  "form": { "note": "Fixes the login bug", "env": "production", "when": null }
-}
-```
-
-Clicks pass without `--watch-self`, because the human's own clicks are the
-ones an agent usually waits for.
-
-Synthetic events for stream-health detection appear as
-`{"event":"slack_connected","at":<ms>}` and `{"event":"slack_disconnected","at":<ms>,"error":…}` —
-these always pass through any filter so consumers can detect gaps.
-
-### Run directly (debugging)
+## CLI mode
 
 ```bash
-# Run the singleton manually (it will refuse to start a second one — heartbeat check):
-SLACK_USER_TOKEN=xoxp-… SLACK_APP_TOKEN=xapp-… node scripts/slack-listen.mjs
-
-# Tail it via the stream binary in another shell:
-node scripts/slack-listen-stream.mjs --watch-self
+node src/server.mjs <tool> [--param value]     # or: npm run cli -- <tool> ...
+node src/server.mjs tools                      # list tools
+node src/server.mjs help slack_send            # a tool's parameters
 ```
 
-To bring up the singleton without writing your own command, just call
-`slack_listen_instructions()` once — the MCP server ensures it on each call.
+Parameters are `--name value` or `--name=value`. Booleans take `--flag` /
+`--no-flag`. Repeat a flag for an array (`--target @pat --target @sam`
+opens a group DM), and pass `buttons` and `form` as JSON.
 
-### Runtime files
+```bash
+node src/server.mjs whoami
+node src/server.mjs slack_history --target "#general" --limit 5
+node src/server.mjs slack_search --query "deploy failed after:2026-11-01" --limit 10
+node src/server.mjs slack_send --target @me --text "Build finished" --file_paths /tmp/report.pdf
+node src/server.mjs slack_send --target @me --text "Ship it?" --buttons '[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]'
+node src/server.mjs slack_unreads --account northwind            # with several profiles
+SLACK_PROFILE=northwind node src/server.mjs slack_unreads         # same, for every call in this shell
+```
 
-All under `$XDG_RUNTIME_DIR/slack-mcp/` (or `/tmp/slack-mcp-<uid>/`
-if `XDG_RUNTIME_DIR` is unset), parent dir `0700`, every file `0600`.
+`tools` and `help` work without credentials. `slack_delete` checks for the
+authorization sentence in the Claude Code transcript folder of the directory
+you run it from, the same as the server does. To call it as `slack-mcp` from
+anywhere, add an alias to your shell profile:
 
-| File | Owner | Purpose |
+```bash
+alias slack-mcp='node /path/to/smcp/src/server.mjs'
+```
+
+## Configuration
+
+| Variable | Default | Description |
 |---|---|---|
-| `tokens.env` | MCP server | Tokens for the singleton (Monitor strips child env; this is the fallback) |
-| `recent-sends.jsonl` | MCP servers (shared) | Echo-suppression. Each successful `slack_send`/`slack_edit` appends `{ts,channel,sent_at}`; singleton drops matching events before they reach `events.jsonl`. TTL 5 min. |
-| `ephemeral-forms.jsonl` | MCP servers (shared) | Each ephemeral `slack_send` with buttons or a form, so the singleton can replace it after a click (Slack leaves the message out of the click). Kept a day. |
-| `listener.heartbeat` | Singleton | mtime touched every 10s; ensureRunning treats >30s as dead |
-| `listener.pid` | Singleton | Diagnostic — current singleton's pid |
-| `listener.spawn.lock` | ensureRunning | O_EXCL ephemeral lock during spawn; prevents concurrent double-spawn |
-| `listener.log` | Singleton | Singleton's stderr (boot, errors, rotation events) |
-| `events.jsonl` | Singleton | Append-only event stream consumed by stream binaries. Rotated to `events.1.jsonl` at 5 MB (two-segment scheme) |
-| `events.1.jsonl` | Singleton | Previous segment; transparently followed by in-flight stream binaries via inode tracking |
-| `stream-heartbeats/<pid>.heartbeat` | Stream binaries | One per active subscriber; diagnostic only |
+| `SLACK_USER_TOKEN` | – | User OAuth token (`xoxp-`). Required unless the user token file exists. |
+| `SLACK_USER_TOKEN_FILE` | `~/.config/slack-mcp/user-token` | Path to a file holding it (`user-token-<profile>` for a named profile) |
+| `SLACK_APP_TOKEN` | – | App-level token (`xapp-`) with `connections:write`, for the listener |
+| `SLACK_APP_TOKEN_FILE` | `~/.config/slack-mcp/app-token` | Path to a file holding it (`app-token-<profile>`) |
+| `SLACK_BOT_TOKEN` | – | Optional bot token (`xoxb-`). Sends and edits try it first. |
+| `SLACK_BOT_TOKEN_FILE` | `~/.config/slack-mcp/bot-token` | Path to a file holding it (`bot-token-<profile>`) |
+| `SLACK_PROFILE` | – | The profile this server uses. When it's unset and several profiles exist, every tool takes an `account` parameter. |
+| `SLACK_CONFIG_DIR` | `~/.config/slack-mcp` | The folder with the token files |
+| `SLACK_BOT_USERNAME` | the app's name | Bot name on text posts (needs `chat:write.customize`) |
+| `SLACK_BOT_ICON_URL` | the app's icon | Bot icon on text posts (needs `chat:write.customize`) |
+| `SLACK_SEND_FOOTER` | `*Sent using* <app name>` | Footer under posts made as you; `""` turns it off |
+| `SLACK_TRANSCRIPT_DIR` | `$CLAUDE_CONFIG_DIR/projects/<cwd folder>`, or `~/.claude/projects/<cwd folder>` | Transcripts `slack_delete` checks for the authorization sentence |
+| `SLACK_LISTEN_INCLUDE_SUBTYPES` | `0` | Listener default for subtype events; the stream's `--include-subtypes` decides per agent |
 
-### Permission UX
+## Development
 
-Grant `Bash` permission once for the named stream binary:
-
+```bash
+npm test                     # unit tests, and the server and CLI over stdio
+npm start                    # run the MCP server from source
+npm run cli -- whoami        # run a tool from source
 ```
-node <repo-path>/scripts/slack-listen-stream.mjs *
-```
 
-(Wildcard covers all filter combinations.) Every agent's `Monitor` call
-from `slack_listen_instructions()` matches this pattern — no per-call
-permission prompts.
+The code is plain JavaScript (ES modules) run by Node, so there is no build
+or type-check step. Adding a tool is an entry in `TOOLS` and a handler in
+`HANDLERS` in `src/server.mjs`, which registers it with the MCP server and
+makes it a CLI subcommand.
 
-### Watch-self caveat (Slack platform)
+| File | What's in it |
+|---|---|
+| `src/server.mjs` | The tool registry, the `account` parameter, each profile's clients, every tool handler |
+| `src/cli.mjs` | CLI dispatcher |
+| `src/config.mjs` | Profiles, token lookup, the setup message |
+| `src/resolver.mjs` | Target → channel ID and fuzzy candidates, cached per Slack client |
+| `src/messages.mjs` | Permalinks, search results, user profiles, `post_at` parsing, scheduled lists, status |
+| `src/unreads.mjs` | Search-driven unread check for `slack_unreads` |
+| `src/mark-read.mjs` | Forward-only read-position marking for `slack_mark_read` |
+| `src/auth-guard.mjs` | Typed-authorization check for `slack_delete` |
+| `src/mrkdwn.mjs` | Markdown → mrkdwn notification text, message blocks with the footer |
+| `src/controls.mjs` | Buttons and form fields, the values a click reports, the message after a click |
+| `src/ephemeral-forms.mjs` | Saved ephemeral forms, for the listener to replace after a click |
+| `src/listen-command.mjs` | The `Monitor` command for the stream binary |
+| `src/listener-singleton.mjs` | `ensureRunning`, heartbeat and paths for the one-listener-per-profile model |
+| `src/runtime-dir.mjs`, `src/runtime-tokens.mjs`, `src/recent-sends.mjs` | The runtime folder, the token handoff to the listener, echo suppression |
+| `scripts/slack-listen.mjs` | The singleton listener daemon: owns Socket Mode, writes `events.jsonl` |
+| `scripts/slack-listen-stream.mjs` | The per-agent stream binary: tails and filters `events.jsonl` for one `Monitor` |
+| `test/*.test.mjs` | `node:test` suites, run with `npm test` |
 
-`watch_self: true` toggles whether the stream binary surfaces events
-where `is_self: true` (the token-holder authored them). It does NOT
-change what Slack delivers over Socket Mode. Empirically (2026-05-25),
-user-token Socket Mode does NOT reliably deliver `message.im` events
-authored by the token-holder via the Slack client — so a self-typed
-DM may not arrive regardless of this flag. File-share events from
-the same user DO arrive. Behavior in `message.channels` /
-`message.mpim` / `message.groups` is unclear; treat watch-self as
-"do not filter" rather than "guarantee delivery." Echoes of our own
-`slack_send` are always suppressed at the singleton level before they
-reach the stream binary, so you never see your own posts come back.
-
-### Token handoff (Monitor strips env)
-
-Monitor spawns child processes with a stripped environment, so a
-Monitor-launched stream binary does **not** inherit `SLACK_USER_TOKEN` /
-`SLACK_APP_TOKEN` from the session. The stream binary doesn't need them
-directly (it just reads `events.jsonl`), but it does spawn the singleton
-on first boot — and the singleton DOES need them. The MCP server writes
-its tokens to `tokens.env` at startup so the singleton can read them as
-an env-stripped child. If the tokens are in the repo `.env` or under
-`~/.config/slack-mcp/`, the singleton reads them from there first.
-
-- **Path**: `$XDG_RUNTIME_DIR/slack-mcp/tokens.env`
-- **Mode**: file `0600`, parent dir `0700`. On a logged-in Linux session
-  `$XDG_RUNTIME_DIR` is itself a `0700` tmpfs that gets cleared at logout.
-- **Format**: dotenv-style `KEY=value` lines.
-- **Precedence**: `process.env` wins. If you set the env vars in the
-  spawning shell, the file is never read.
-
-`slack_listen_instructions()` surfaces `runtime_tokens_path` and
-`runtime_tokens_file_present` so an agent debugging a "tokens missing"
-error can see whether the file is where it expects.
-
-> Threat model: this protects against unrelated processes on the same
-> machine snooping `ps`/`environ`. It does **not** protect against another
-> process running as the same user — but at that point the attacker can
-> read `~/.claude.json` directly anyway.
-
-## Done means
+### Manual end-to-end check
 
 1. `slack_send("@alex", "test", ["/tmp/foo.png"])` from a Claude Code
    session posts as the human user with the PNG attached.
@@ -847,110 +1093,6 @@ error can see whether the file is where it expects.
    → gets the full thread context → calls
    `slack_send(target=channel_id, thread_ts=parent_ts, text=…)` and the reply
    lands in-thread.
-
-## Footer
-
-Every message posted as you gets a footer so recipients can tell it came
-through automation. It is a context block, the small grey line under the
-message that Slack's own MCP uses for "Sent using Claude":
-
-```
-your message text
-Sent using L.E.O
-```
-
-The name is the app's name from its Basic Information page, read once with
-`bots.info` through the bot token's `bot_id`. Without a bot token, the
-footer says "Sent using AI". Override or disable it via env:
-
-- `SLACK_SEND_FOOTER="*Sent using* Claude"`: custom footer text (Slack mrkdwn)
-- `SLACK_SEND_FOOTER=""`: no footer
-
-The footer is only added when the caller-supplied text is non-empty (so
-file-only uploads with no caption stay caption-less). `slack_edit` adds it
-again, so editing doesn't remove it.
-
-A Markdown message with the footer is sent as a `markdown` block, which
-Slack converts to rich text. Its `text`, which Slack shows in notifications
-and screen readers, is the same Markdown converted to Slack's mrkdwn with
-[marked](https://marked.js.org/)'s parser, plus the footer. Mentions
-(`<@U…>`, `<#C…>`, `<!here>`) and `<url|text>` links are kept as they
-are. A `format: "mrkdwn"` message is sent as section blocks, split at line
-breaks every 3000 characters (Slack's limit per section), and its `text` is
-the original text plus the footer.
-
-### Agent signature
-
-Both `slack_send` and `slack_edit` accept an optional `agent_signature` string.
-If set, it is added in parentheses at the end of the footer:
-
-```
-your message text
-Sent using L.E.O (Claude Code)
-```
-
-This is opt-in, so agents that want to identify themselves can. If
-`SLACK_SEND_FOOTER` is empty, the signature is also suppressed (no footer
-at all).
-
-> Note: Slack already shows the app's name in the sidebar preview of a post
-> made as you, but not in the message itself, so the footer is what
-> recipients see in the conversation. Posts made as the bot (see §Posting as
-> a bot) show the bot's name and the APP badge, so they get no footer and
-> `agent_signature` is ignored for them.
-## Notes / gotchas
-
-- `files_upload_v2` requires channel **IDs**, not names — the resolver always
-  produces an ID before calling it.
-- The token holder must be a member of the channel they're posting into.
-  For private channels, invite yourself first, and invite the bot too if it
-  should post there as itself.
-- The channel and user lists behind name lookups are refetched every 10
-  minutes, and sooner when a name isn't found, so a new channel can be
-  addressed by name without restarting the server. A name that resolved
-  once keeps its ID for the server's lifetime.
-- This MCP has no reactions, canvases or drafts. Use the
-  `mcp__claude_ai_Slack__*` connector for those.
-
-## Files
-
-```
-slack-mcp/
-├── package.json
-├── README.md
-├── LICENSE
-├── .env.example
-├── src/
-│   ├── server.mjs               # MCP stdio server (slack_send / edit / delete / history / mark_read / scheduled / unreads / set_status / file_download / resolve / search / listen_instructions)
-│   ├── messages.mjs             # permalinks, search results, user profiles, post_at parsing, scheduled lists, status
-│   ├── unreads.mjs              # search-driven unread check for slack_unreads
-│   ├── auth-guard.mjs           # typed-authorization check for slack_delete
-│   ├── mrkdwn.mjs               # Markdown → mrkdwn notification text, message blocks with footer
-│   ├── controls.mjs             # slack_send buttons and form fields, the values a click reports, the message after a click
-│   ├── ephemeral-forms.mjs      # saved ephemeral forms, for the listener to replace after a click
-│   ├── mark-read.mjs            # forward-only read-position marking for slack_mark_read
-│   ├── config.mjs               # loads tokens from env → repo .env → ~/.config/slack-mcp/
-│   ├── resolver.mjs             # target → channel ID + fuzzy candidates
-│   ├── runtime-tokens.mjs       # tokens.env handoff (server → singleton)
-│   ├── recent-sends.mjs         # recent-sends.jsonl shared dedup for echo suppression
-│   └── listener-singleton.mjs   # ensureRunning/heartbeat/path constants for the one-daemon-per-machine model
-├── scripts/
-│   ├── slack-listen.mjs         # Singleton listener daemon — owns Socket Mode, writes events.jsonl
-│   └── slack-listen-stream.mjs  # Per-agent stream binary — tails+filters events.jsonl for one Monitor session
-└── test/
-    ├── auth-guard.test.mjs
-    ├── config.test.mjs
-    ├── controls.test.mjs
-    ├── ephemeral-forms.test.mjs
-    ├── recent-sends.test.mjs
-    ├── listener-singleton.test.mjs
-    ├── mark-read.test.mjs
-    ├── messages.test.mjs
-    ├── mrkdwn.test.mjs
-    ├── resolver.test.mjs
-    ├── unreads.test.mjs
-    └── slack-listen-stream.test.mjs    # run all: `npm test`
-```
 
 ## License
 

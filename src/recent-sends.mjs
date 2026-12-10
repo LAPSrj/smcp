@@ -9,7 +9,7 @@
 // model, all tabs share the user token, so all sends are "ours" and
 // should be deduped equally.
 //
-// Layout:  $XDG_RUNTIME_DIR/slack-mcp/recent-sends.jsonl
+// Layout:  $XDG_RUNTIME_DIR/slack-mcp/recent-sends.jsonl (profiles/<name>/ for a named profile)
 // Fallback dir: /tmp/slack-mcp-<uid>/                  (mkdir -m 0700)
 // File mode: 0600
 // Format:   one JSON object per line: {"ts":"…","channel":"…","sent_at":<ms>}
@@ -28,12 +28,12 @@ import { runtimeDir } from './runtime-dir.mjs';
 export const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_BYTES = 64 * 1024; // prune trigger; well above steady-state size
 
-export function recentSendsPath() {
-  return path.join(runtimeDir(), 'recent-sends.jsonl');
+export function recentSendsPath(profile) {
+  return path.join(runtimeDir(profile), 'recent-sends.jsonl');
 }
 
-function ensureDir() {
-  const dir = runtimeDir();
+function ensureDir(profile) {
+  const dir = runtimeDir(profile);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(dir, 0o700); } catch (_) { /* best effort */ }
   return dir;
@@ -41,7 +41,7 @@ function ensureDir() {
 
 // Append one record. Returns the path on success, null on failure. Never
 // throws — dedup state is best-effort by design; caller should log on null.
-export function recordSend({ ts, channel, sent_at }) {
+export function recordSend({ ts, channel, sent_at }, profile) {
   if (typeof ts !== 'string' || ts.length === 0) return null;
   if (typeof channel !== 'string' || channel.length === 0) return null;
   const entry = {
@@ -51,13 +51,13 @@ export function recordSend({ ts, channel, sent_at }) {
   };
   const line = JSON.stringify(entry) + '\n';
   try {
-    ensureDir();
-    const target = recentSendsPath();
+    ensureDir(profile);
+    const target = recentSendsPath(profile);
     fs.appendFileSync(target, line, { mode: 0o600 });
     // Re-assert mode in case the file was created with a different umask
     // or pre-existed with looser perms.
     try { fs.chmodSync(target, 0o600); } catch (_) { /* best effort */ }
-    maybePrune(target);
+    maybePrune(target, profile);
     return target;
   } catch (_) {
     return null;
@@ -66,8 +66,8 @@ export function recordSend({ ts, channel, sent_at }) {
 
 // Read all entries within `ttlMs` of `now`. Returns [] on missing /
 // unreadable / empty file. Never throws.
-export function readRecentSends({ ttlMs = DEFAULT_TTL_MS, now = Date.now() } = {}) {
-  const target = recentSendsPath();
+export function readRecentSends({ ttlMs = DEFAULT_TTL_MS, now = Date.now(), profile } = {}) {
+  const target = recentSendsPath(profile);
   let raw;
   try {
     raw = fs.readFileSync(target, 'utf8');
@@ -101,10 +101,10 @@ export function matchesRecentSend(entries, { channel, ts }) {
 // Rewrite the file keeping only entries within `ttlMs`. Best-effort, racy
 // against concurrent appends — see file header. Returns true on success,
 // false on failure or skip. Exported for tests + manual use.
-export function pruneRecentSends({ ttlMs = DEFAULT_TTL_MS, now = Date.now() } = {}) {
-  const target = recentSendsPath();
+export function pruneRecentSends({ ttlMs = DEFAULT_TTL_MS, now = Date.now(), profile } = {}) {
+  const target = recentSendsPath(profile);
   if (!fs.existsSync(target)) return false;
-  const fresh = readRecentSends({ ttlMs, now });
+  const fresh = readRecentSends({ ttlMs, now, profile });
   const tmp = `${target}.${process.pid}.tmp`;
   try {
     if (fresh.length === 0) {
@@ -123,9 +123,9 @@ export function pruneRecentSends({ ttlMs = DEFAULT_TTL_MS, now = Date.now() } = 
   }
 }
 
-function maybePrune(target) {
+function maybePrune(target, profile) {
   try {
     const st = fs.statSync(target);
-    if (st.size > MAX_BYTES) pruneRecentSends();
+    if (st.size > MAX_BYTES) pruneRecentSends({ profile });
   } catch (_) { /* best effort */ }
 }

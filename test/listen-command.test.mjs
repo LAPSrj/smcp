@@ -34,6 +34,19 @@ describe('buildMonitor', () => {
   });
 });
 
+describe('buildMonitor profiles', () => {
+  it('the default profile adds no flag, so existing commands stay the same', () => {
+    assert.equal(buildMonitor({ profile: 'default' }).command, `node ${STREAM_BINARY_PATH}`);
+  });
+
+  it('a named profile goes on the command line, because Monitor strips env', () => {
+    const flags = flagsOf(buildMonitor({ profile: 'work', channel: 'C1' }).command);
+    assert.equal(flags.profile, 'work');
+    assert.equal(flags.channel, 'C1');
+    assert.equal(flagsOf(replyWatch('C1', 'work').monitor.command).profile, 'work');
+  });
+});
+
 describe('replyWatch', () => {
   const watch = replyWatch('C1');
   const flags = flagsOf(watch.monitor.command);

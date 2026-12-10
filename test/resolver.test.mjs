@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
-import { beforeEach, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 
 import { __testing, resolveTarget, resolveUserId, searchTargets } from '../src/resolver.mjs';
 
-const { CACHE } = __testing;
+const { cacheFor } = __testing;
 
 function fakeSlack({ channels = [], users = [] } = {}) {
   const calls = [];
@@ -30,23 +30,13 @@ function fakeSlack({ channels = [], users = [] } = {}) {
 const channel = (id, name, extra = {}) => ({ id, name, is_private: false, is_im: false, is_mpim: false, ...extra });
 const user = (id, name, profile = {}) => ({ id, name, real_name: name, profile });
 
-beforeEach(() => {
-  CACHE.resolved.clear();
-  CACHE.dms.clear();
-  CACHE.userById.clear();
-  CACHE.channels = null;
-  CACHE.channelsAt = 0;
-  CACHE.users = null;
-  CACHE.usersAt = 0;
-  CACHE.selfUserId = null;
-});
 
 describe('resolveTarget list refresh', () => {
   it('refetches the channel list when a name is missing and the list is over 30 s old', async () => {
     const slack = fakeSlack({ channels: [channel('C1', 'general')] });
     assert.equal((await resolveTarget(slack, '#general')).channel_id, 'C1');
     slack.state.channels = [channel('C1', 'general'), channel('C2', 'brand-new')];
-    CACHE.channelsAt = Date.now() - 31_000;
+    cacheFor(slack).channelsAt = Date.now() - 31_000;
     assert.equal((await resolveTarget(slack, '#brand-new')).channel_id, 'C2');
     assert.equal(slack.calls.filter((c) => c === 'conversations.list').length, 2);
   });
@@ -62,8 +52,8 @@ describe('resolveTarget list refresh', () => {
   it('refetches a list older than 10 minutes even when the name matches', async () => {
     const slack = fakeSlack({ channels: [channel('C1', 'general')] });
     await resolveTarget(slack, '#general');
-    CACHE.resolved.clear();
-    CACHE.channelsAt = Date.now() - 11 * 60_000;
+    cacheFor(slack).resolved.clear();
+    cacheFor(slack).channelsAt = Date.now() - 11 * 60_000;
     await resolveTarget(slack, '#general');
     assert.equal(slack.calls.filter((c) => c === 'conversations.list').length, 2);
   });
@@ -134,5 +124,14 @@ describe('resolveUserId', () => {
   it('rejects a channel', async () => {
     assert.equal((await resolveUserId(fakeSlack(), '#general')).error, 'not_a_user');
     assert.equal((await resolveUserId(fakeSlack(), 'C0123456')).error, 'not_a_user');
+  });
+});
+
+describe('caches per client', () => {
+  it('two workspaces resolve the same name to their own channel', async () => {
+    const a = fakeSlack({ channels: [channel('C1', 'general')] });
+    const b = fakeSlack({ channels: [channel('C2', 'general')] });
+    assert.equal((await resolveTarget(a, '#general')).channel_id, 'C1');
+    assert.equal((await resolveTarget(b, '#general')).channel_id, 'C2');
   });
 });

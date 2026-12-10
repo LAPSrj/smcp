@@ -36,6 +36,17 @@ describe('listener-singleton paths', () => {
   });
 });
 
+describe('listener-singleton profiles', () => {
+  it("a named profile's files are in profiles/<name>, apart from the default listener", () => {
+    const dir = path.join(SANDBOX, 'slack-mcp', 'profiles', 'work');
+    assert.equal(mod.eventsPath('work'), path.join(dir, 'events.jsonl'));
+    assert.equal(mod.heartbeatPath('work'), path.join(dir, 'listener.heartbeat'));
+    mod.writeHeartbeat();
+    assert.equal(mod.singletonAlive(), true);
+    assert.equal(mod.singletonAlive('work'), false);
+  });
+});
+
 describe('singletonAlive / heartbeat', () => {
   it('returns false when no heartbeat file exists', () => {
     assert.equal(mod.singletonAlive(), false);

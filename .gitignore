@@ -1,5 +1,14 @@
 node_modules/
+dist/
 .env
 .env.local
 *.log
 .DS_Store
+
+# Local MCP client config — may contain live tokens. Use .mcp.json.example as the template.
+.mcp.json
+
+CLAUDE.local.md
+
+# Machine-local Claude Code settings
+.claude/settings.local.json

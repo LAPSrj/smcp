@@ -21,6 +21,8 @@
 //                           matches)
 //
 // CLI flags (positioning / overrides):
+//   --profile <name>        follow this profile's listener (default:
+//                           SLACK_PROFILE, else the profile "default")
 //   --events-file <path>    override events.jsonl path (testing)
 //
 // Synthetic events (slack_connected / slack_disconnected) ALWAYS pass
@@ -46,6 +48,7 @@ export function parseArgs(argv) {
     channel: null,
     thread: null,
     eventsFile: null,
+    profile: null,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -62,6 +65,8 @@ export function parseArgs(argv) {
         out.thread = argv[++i] ?? null; break;
       case '--events-file':
         out.eventsFile = argv[++i] ?? null; break;
+      case '--profile':
+        out.profile = argv[++i] ?? null; break;
       case '--help':
       case '-h':
         printHelp();
@@ -82,6 +87,7 @@ function printHelp() {
   console.error('  --include-subtypes     include edits, joins, bot posts and other subtypes (default: drop)');
   console.error('  --channel <C…>         filter to one channel ID');
   console.error('  --thread <ts>          filter to one thread (matches thread_ts or parent ts)');
+  console.error('  --profile <name>       follow this profile\'s listener (default: SLACK_PROFILE, else "default")');
   console.error('  --events-file <path>   override events.jsonl path (testing)');
 }
 
@@ -301,6 +307,8 @@ export function keepListenerRunning({ intervalMs = HEARTBEAT_TICK_MS, ...ensureO
 
 async function main() {
   const flags = parseArgs(process.argv);
+  // Every runtime path and the listener this binary starts follow SLACK_PROFILE.
+  if (flags.profile) process.env.SLACK_PROFILE = flags.profile;
   const filePath = flags.eventsFile ?? defaultEventsPath();
 
   // Ensure the singleton is running. ensureRunning() inherits SLACK_* env

@@ -10,14 +10,14 @@ import { runtimeDir } from './runtime-dir.mjs';
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 
-export function ephemeralFormsPath() {
-  return path.join(runtimeDir(), 'ephemeral-forms.jsonl');
+export function ephemeralFormsPath(profile) {
+  return path.join(runtimeDir(profile), 'ephemeral-forms.jsonl');
 }
 
-function readFresh(now) {
+function readFresh(now, profile) {
   let raw;
   try {
-    raw = fs.readFileSync(ephemeralFormsPath(), 'utf8');
+    raw = fs.readFileSync(ephemeralFormsPath(profile), 'utf8');
   } catch (err) {
     if (err.code === 'ENOENT') return [];
     throw err;
@@ -34,11 +34,11 @@ function readFresh(now) {
 }
 
 // Rewrites the file without expired entries, through tmp+rename.
-export function recordEphemeralForm({ message_ts, channel, text, blocks }, now = Date.now()) {
-  const dir = runtimeDir();
+export function recordEphemeralForm({ message_ts, channel, text, blocks }, now = Date.now(), profile) {
+  const dir = runtimeDir(profile);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const entries = [...readFresh(now), { message_ts, channel, text, blocks, saved_at: now }];
-  const target = ephemeralFormsPath();
+  const entries = [...readFresh(now, profile), { message_ts, channel, text, blocks, saved_at: now }];
+  const target = ephemeralFormsPath(profile);
   const tmp = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', { mode: 0o600 });
   fs.renameSync(tmp, target);

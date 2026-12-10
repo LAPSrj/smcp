@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// MCP server exposing the slack_* tools (see TOOLS) over stdio.
+// MCP server exposing the slack_* tools (see TOOLS) over stdio, and the same
+// tools as a CLI when it gets arguments (see cli.mjs).
 // Reads with the user OAuth token (xoxp-…). Sends and edits go through the
 // optional bot token (xoxb-…) when it can post there, otherwise as the user.
 
@@ -17,7 +18,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { WebClient } from '@slack/web-api';
 
-import { loadConfig, missingTokenHelp } from './config.mjs';
+import { runCli } from './cli.mjs';
+import { SetupError, accountMode, configDir, missingTokenHelp, resolveTokens, sameMode, setupMessage, tokenFilePath } from './config.mjs';
 import { resolveSendTarget, resolveUserId, searchTargets, lookupUserName } from './resolver.mjs';
 import { buildPermalink, conversationDisplay, listScheduled, parsePostAt, searchSlack, setOwnStatus, userInfo, SEARCH_MAX_LIMIT } from './messages.mjs';
 import { findUnreads, DEFAULT_DAYS, MAX_DAYS } from './unreads.mjs';
@@ -38,178 +40,197 @@ import {
   listenerLogPath,
 } from './listener-singleton.mjs';
 
-for (const [key, source] of Object.entries(loadConfig())) {
-  if (source !== 'env') console.error(`slack-mcp: ${key} loaded from ${source}`);
-}
+// Mode: MCP server on stdio (no args) vs one CLI call.
+const CLI_ARGS = process.argv.slice(2).filter((a) => a !== '--stdio');
+const CLI_MODE = CLI_ARGS.length > 0 && !process.argv.includes('--stdio');
 
-const USER_TOKEN = process.env.SLACK_USER_TOKEN;
-if (!USER_TOKEN) {
-  console.error(
-    `slack-mcp: no SLACK_USER_TOKEN (xoxp-… user OAuth token) found: ${missingTokenHelp('SLACK_USER_TOKEN')} See README.`,
-  );
-  process.exit(1);
-}
-if (!USER_TOKEN.startsWith('xoxp-')) {
-  console.error(
-    `slack-mcp: SLACK_USER_TOKEN does not start with "xoxp-". This MCP requires a user OAuth token so messages are sent as the human user. Got prefix: ${USER_TOKEN.slice(0, 5)}…`,
-  );
-  process.exit(1);
-}
+// Accounts: one profile per user token file, see config.mjs.
+let mode = accountMode(process.env);
 
-const slack = new WebClient(USER_TOKEN);
-
-let workspaceUrlCache = null;
-async function workspaceUrl() {
-  workspaceUrlCache ??= (await slack.auth.test()).url;
-  return workspaceUrlCache;
-}
-
-let selfIdCache = null;
-async function selfUserId() {
-  selfIdCache ??= (await slack.auth.test()).user_id;
-  return selfIdCache;
-}
-
-// Optional bot token: sends and edits try it first and fall back to the user.
-const BOT_TOKEN = process.env.SLACK_BOT_TOKEN || '';
-let bot = null;
-if (BOT_TOKEN.startsWith('xoxb-')) {
-  bot = new WebClient(BOT_TOKEN);
-} else if (BOT_TOKEN) {
-  console.error(
-    `slack-mcp: SLACK_BOT_TOKEN does not start with "xoxb-", so every message is sent as the user. Got prefix: ${BOT_TOKEN.slice(0, 5)}…`,
-  );
-}
 // "@me" is the DM where agents reach the user: the one with the bot, which
 // notifies them, or their self-DM without a bot. In a group-DM list it is
 // the user, whom the resolver drops because Slack adds them anyway.
 const isMe = (t) => typeof t === 'string' && t.trim().toLowerCase() === '@me';
-let botUserIdCache = null;
-async function botUserId() {
-  botUserIdCache ??= (await bot.auth.test()).user_id;
-  return botUserIdCache;
-}
-
-let meIds = null;
-async function expandMe(target) {
-  const list = Array.isArray(target) ? target : [target];
-  if (!list.some(isMe)) return target;
-  if (!meIds) {
-    const self = (await slack.auth.test()).user_id;
-    let dm = self;
-    if (bot) {
-      try {
-        dm = await botUserId();
-      } catch (err) {
-        console.error(`slack-mcp: bot auth.test failed, @me falls back to the self-DM: ${formatSlackError(err)}`);
-      }
-    }
-    meIds = { self, dm };
-  }
-  if (list.length === 1) return meIds.dm;
-  return list.map((t) => (isMe(t) ? meIds.self : t));
-}
-
-// Conversations only the bot is in (people's DMs with it) are invisible to
-// the user token, so a channel ID the user can't resolve is tried as the bot.
-// Returns the resolution and the client that can read that conversation.
-async function resolveConversation(target) {
-  const expanded = await expandMe(target);
-  const resolution = await resolveSendTarget(slack, expanded);
-  const id = typeof expanded === 'string' ? expanded.trim() : '';
-  if (!resolution.error || !bot || !/^[CGD][A-Z0-9]{6,}$/.test(id)) return { resolution, reader: slack };
-  try {
-    const { channel: c } = await bot.conversations.info({ channel: id });
-    const type = c.is_im ? 'im' : c.is_mpim ? 'mpim' : c.is_private ? 'private_channel' : 'public_channel';
-    let display = c.name ? `#${c.name}` : c.id;
-    if (c.is_im && c.user) display = `bot DM with @${(await lookupUserName(slack, c.user))?.name ?? c.user}`;
-    return { resolution: { channel_id: c.id, type, display, bot_only: true }, reader: bot };
-  } catch {
-    return { resolution, reader: slack };
-  }
-}
 
 const BOT_IDENTITY = Object.fromEntries(
   [['username', process.env.SLACK_BOT_USERNAME], ['icon_url', process.env.SLACK_BOT_ICON_URL]].filter(([, v]) => v),
 );
-
-// Hand off tokens to the listener via $XDG_RUNTIME_DIR/slack-mcp/tokens.env
-// (mode 0600, in user-private tmpfs). Monitor strips env from spawned children;
-// rather than push tokens into the listener's command line — visible in
-// `ps`/`/proc/*/cmdline` to other processes — the server publishes them to a
-// per-user runtime file the listener reads as a fallback when its own env is
-// missing.
-//
-// No on-exit cleanup: with multiple concurrent server instances (one per
-// claude tab), unlinking on shutdown would delete a file siblings still
-// depend on. XDG_RUNTIME_DIR auto-clears at user logout, which is the only
-// safe cleanup boundary in a multi-process world.
-function ensureRuntimeTokens() {
-  try {
-    return writeTokens({
-      SLACK_USER_TOKEN: USER_TOKEN,
-      SLACK_APP_TOKEN: process.env.SLACK_APP_TOKEN ?? '',
-      SLACK_BOT_TOKEN: bot ? BOT_TOKEN : '',
-    });
-  } catch (err) {
-    console.error(`slack-mcp: could not write runtime tokens: ${err.message}`);
-    return null;
-  }
-}
-let RUNTIME_TOKENS_PATH = ensureRuntimeTokens();
-if (RUNTIME_TOKENS_PATH) {
-  console.error(`slack-mcp: wrote runtime tokens to ${RUNTIME_TOKENS_PATH}`);
-}
-
-// Bring up the singleton Slack listener at server boot. Best-effort —
-// errors don't fail the server boot since the MCP-side tools (send/edit/
-// history/file_download/resolve) work without it. The listener daemon is
-// only required for the slack_listen_instructions consumer flow.
-ensureSingleton().then((result) => {
-  if (result.error) {
-    console.error(`slack-mcp: singleton listener ensure failed: ${result.error}`);
-  } else if (result.alreadyRunning) {
-    console.error(`slack-mcp: singleton listener alive (pid=${result.pid}, heartbeat_age=${result.heartbeat_age_ms}ms)`);
-  } else if (result.spawned) {
-    console.error(`slack-mcp: spawned singleton listener (pid=${result.pid})${result.warning ? ` warning=${result.warning}` : ''}`);
-  }
-}).catch((err) => {
-  console.error(`slack-mcp: singleton ensure threw: ${err.message}`);
-});
 
 // Footer under messages posted as the user, so recipients can tell they came
 // through automation. Default "*Sent using* <app name>"; an empty
 // SLACK_SEND_FOOTER disables it.
 const FOOTER = process.env.SLACK_SEND_FOOTER;
 
-// The name Slack shows for the app's posts. bots.info needs users:read, which
-// the user token has and the bot token may not.
-let appNameCache = null;
-function appName() {
-  appNameCache ??= (async () => {
-    if (!bot) return 'AI';
-    try {
-      return (await slack.bots.info({ bot: (await bot.auth.test()).bot_id })).bot?.name || 'AI';
-    } catch (err) {
-      console.error(`slack-mcp: could not read the app name for the footer: ${formatSlackError(err)}`);
-      return 'AI';
+// One profile's tokens, clients and caches. Rebuilt when its token files
+// change, so a token written later works without a restart.
+function makeAccount(profile, tokens) {
+  const userToken = tokens.SLACK_USER_TOKEN;
+  const appToken = tokens.SLACK_APP_TOKEN ?? '';
+  const rawBot = tokens.SLACK_BOT_TOKEN ?? '';
+  const slack = new WebClient(userToken);
+  // Optional bot token: sends and edits try it first and fall back to the user.
+  let bot = null;
+  if (rawBot.startsWith('xoxb-')) {
+    bot = new WebClient(rawBot);
+  } else if (rawBot) {
+    console.error(
+      `slack-mcp: SLACK_BOT_TOKEN for the profile "${profile}" does not start with "xoxb-", so every message is sent as the user. Got prefix: ${rawBot.slice(0, 5)}…`,
+    );
+  }
+  const a = { profile, userToken, botToken: bot ? rawBot : '', appToken, slack, bot };
+
+  let workspaceUrlCache = null;
+  a.workspaceUrl = async () => {
+    workspaceUrlCache ??= (await slack.auth.test()).url;
+    return workspaceUrlCache;
+  };
+
+  let selfIdCache = null;
+  a.selfUserId = async () => {
+    selfIdCache ??= (await slack.auth.test()).user_id;
+    return selfIdCache;
+  };
+
+  let botUserIdCache = null;
+  a.botUserId = async () => {
+    botUserIdCache ??= (await bot.auth.test()).user_id;
+    return botUserIdCache;
+  };
+
+  let meIds = null;
+  a.expandMe = async (target) => {
+    const list = Array.isArray(target) ? target : [target];
+    if (!list.some(isMe)) return target;
+    if (!meIds) {
+      const self = (await slack.auth.test()).user_id;
+      let dm = self;
+      if (bot) {
+        try {
+          dm = await a.botUserId();
+        } catch (err) {
+          console.error(`slack-mcp: bot auth.test failed, @me falls back to the self-DM: ${formatSlackError(err)}`);
+        }
+      }
+      meIds = { self, dm };
     }
-  })();
-  return appNameCache;
+    if (list.length === 1) return meIds.dm;
+    return list.map((t) => (isMe(t) ? meIds.self : t));
+  };
+
+  // Conversations only the bot is in (people's DMs with it) are invisible to
+  // the user token, so a channel ID the user can't resolve is tried as the bot.
+  // Returns the resolution and the client that can read that conversation.
+  a.resolveConversation = async (target) => {
+    const expanded = await a.expandMe(target);
+    const resolution = await resolveSendTarget(slack, expanded);
+    const id = typeof expanded === 'string' ? expanded.trim() : '';
+    if (!resolution.error || !bot || !/^[CGD][A-Z0-9]{6,}$/.test(id)) return { resolution, reader: slack };
+    try {
+      const { channel: c } = await bot.conversations.info({ channel: id });
+      const type = c.is_im ? 'im' : c.is_mpim ? 'mpim' : c.is_private ? 'private_channel' : 'public_channel';
+      let display = c.name ? `#${c.name}` : c.id;
+      if (c.is_im && c.user) display = `bot DM with @${(await lookupUserName(slack, c.user))?.name ?? c.user}`;
+      return { resolution: { channel_id: c.id, type, display, bot_only: true }, reader: bot };
+    } catch {
+      return { resolution, reader: slack };
+    }
+  };
+
+  // The name Slack shows for the app's posts. bots.info needs users:read, which
+  // the user token has and the bot token may not.
+  let appNameCache = null;
+  const appName = () => {
+    appNameCache ??= (async () => {
+      if (!bot) return 'AI';
+      try {
+        return (await slack.bots.info({ bot: (await bot.auth.test()).bot_id })).bot?.name || 'AI';
+      } catch (err) {
+        console.error(`slack-mcp: could not read the app name for the footer: ${formatSlackError(err)}`);
+        return 'AI';
+      }
+    })();
+    return appNameCache;
+  };
+
+  const footerText = async (signature) => {
+    if (FOOTER === '') return '';
+    const base = FOOTER ?? `*Sent using* ${await appName()}`;
+    const sig = typeof signature === 'string' ? signature.trim() : '';
+    return sig ? `${base} (${sig})` : base;
+  };
+
+  a.userContent = async (text, signature, markdown, controls = []) => {
+    if (!text) return null;
+    const footer = await footerText(signature);
+    if (footer || controls.length > 0) return messageBlocks(text, { markdown, footer, controls });
+    return messageContent(text, markdown);
+  };
+
+  const labelCache = new Map();
+  // A conversation's name for people, from whichever token can see it.
+  a.conversationLabel = async (channel_id) => {
+    if (labelCache.has(channel_id)) return labelCache.get(channel_id);
+    for (const client of [slack, bot].filter(Boolean)) {
+      try {
+        const { channel } = await client.conversations.info({ channel: channel_id });
+        const label = await conversationDisplay(channel, (id) => lookupUserName(slack, id));
+        labelCache.set(channel_id, label);
+        return label;
+      } catch {
+        // try the next token
+      }
+    }
+    return channel_id;
+  };
+
+  // Hand off tokens to the listener via $XDG_RUNTIME_DIR/slack-mcp/tokens.env
+  // (profiles/<name>/ for a named profile; mode 0600, in user-private tmpfs).
+  // Monitor strips env from spawned children; rather than push tokens into the
+  // listener's command line — visible in `ps`/`/proc/*/cmdline` to other
+  // processes — the server publishes them to a per-user runtime file the
+  // listener reads as a fallback when its own env is missing.
+  //
+  // No on-exit cleanup: with multiple concurrent server instances (one per
+  // claude tab), unlinking on shutdown would delete a file siblings still
+  // depend on. XDG_RUNTIME_DIR auto-clears at user logout, which is the only
+  // safe cleanup boundary in a multi-process world.
+  a.publishTokens = () => {
+    try {
+      return writeTokens({ SLACK_USER_TOKEN: userToken, SLACK_APP_TOKEN: appToken, SLACK_BOT_TOKEN: a.botToken }, profile);
+    } catch (err) {
+      console.error(`slack-mcp: could not write runtime tokens: ${err.message}`);
+      return null;
+    }
+  };
+
+  return a;
 }
 
-async function footerText(signature) {
-  if (FOOTER === '') return '';
-  const base = FOOTER ?? `*Sent using* ${await appName()}`;
-  const sig = typeof signature === 'string' ? signature.trim() : '';
-  return sig ? `${base} (${sig})` : base;
-}
+const accounts = new Map();
 
-async function userContent(text, signature, markdown, controls = []) {
-  if (!text) return null;
-  const footer = await footerText(signature);
-  if (footer || controls.length > 0) return messageBlocks(text, { markdown, footer, controls });
-  return messageContent(text, markdown);
+// Tokens are read on every call, so the server starts without them and picks
+// up a token written later.
+function getAccount(profile) {
+  const { tokens, sources } = resolveTokens({ profile });
+  const user = tokens.SLACK_USER_TOKEN;
+  if (!user) throw new SetupError(setupMessage(profile));
+  if (!user.startsWith('xoxp-')) {
+    throw new SetupError(
+      `SLACK_USER_TOKEN (from ${sources.SLACK_USER_TOKEN}) does not start with "xoxp-". This server needs a user OAuth token so messages are sent as the human user. Got prefix: ${user.slice(0, 5)}…\n\n${setupMessage(profile)}`,
+    );
+  }
+  const key = [user, tokens.SLACK_BOT_TOKEN ?? '', tokens.SLACK_APP_TOKEN ?? ''].join('\n');
+  const hit = accounts.get(profile);
+  if (hit?.key === key) return hit.account;
+  const account = makeAccount(profile, tokens);
+  accounts.set(profile, { key, account });
+  if (!CLI_MODE) {
+    for (const [name, source] of Object.entries(sources)) {
+      if (source !== 'env') console.error(`slack-mcp: ${name} loaded from ${source}`);
+    }
+    account.publishTokens();
+  }
+  return account;
 }
 
 const FORMAT_SCHEMA = {
@@ -649,35 +670,94 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'whoami',
+    description:
+      'Show the Slack user and workspace the user token belongs to, the bot when a bot token is set, and whether the listener has its app token. ' +
+      'Use it to check the setup works.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 ];
 
+// Without an account parameter in single-account mode; with a required one
+// listing the profiles when several exist and the env block doesn't pick one.
+function toolsForMode(m = mode) {
+  if (m.kind === 'single') return TOOLS;
+  const account = {
+    type: 'string',
+    enum: m.profiles,
+    description: `Which Slack account (profile) to use: ${m.profiles.join(', ')}. Pick the one the request is about, or ask the user.`,
+  };
+  return TOOLS.map((t) => ({
+    ...t,
+    inputSchema: {
+      ...t.inputSchema,
+      properties: { account, ...t.inputSchema.properties },
+      required: ['account', ...(t.inputSchema.required ?? [])],
+    },
+  }));
+}
+
+const HANDLERS = {
+  slack_send: handleSend,
+  slack_edit: handleEdit,
+  slack_history: handleHistory,
+  slack_mark_read: handleMarkRead,
+  slack_listen_instructions: handleListenInstructions,
+  slack_file_download: handleFileDownload,
+  slack_resolve: handleResolve,
+  slack_search: handleSearch,
+  slack_delete: handleDelete,
+  slack_scheduled: handleScheduled,
+  slack_unreads: handleUnreads,
+  slack_set_status: handleSetStatus,
+  whoami: handleWhoami,
+};
+
+// Slack's answers for a token that no longer works.
+const REJECTED_TOKEN = new Set(['invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive']);
+
+async function callTool(name, args) {
+  const handler = HANDLERS[name];
+  if (!handler) return errorResult(`unknown tool: ${name}`);
+  const { account, ...rest } = args ?? {};
+  const m = mode;
+  if (m.kind === 'multi' && !m.profiles.includes(account)) {
+    return errorResult(
+      account === undefined
+        ? `Pass account, one of: ${m.profiles.join(', ')}.`
+        : `account must be one of: ${m.profiles.join(', ')} (got ${JSON.stringify(account)})`,
+    );
+  }
+  const profile = m.kind === 'single' ? m.profile : account;
+  let result;
+  try {
+    result = await handler(rest, getAccount(profile));
+  } catch (err) {
+    if (err instanceof SetupError) {
+      result = { isError: true, content: [{ type: 'text', text: err.message }] };
+    } else if (REJECTED_TOKEN.has(err?.data?.error)) {
+      const files = ['SLACK_USER_TOKEN', 'SLACK_BOT_TOKEN'].map((k) => tokenFilePath(k, { profile }));
+      result = errorResult(
+        `Slack rejected a token (${err.data.error}). Ask the user to copy the current tokens from the Slack app's OAuth & Permissions page into ${files.join(' and ')} ` +
+          '(install -m 600 /dev/stdin <file>, paste, Enter, Ctrl-D), or into the env block. Call whoami to check.',
+      );
+    } else {
+      result = errorResult(formatSlackError(err));
+    }
+  }
+  if (m.kind === 'multi') result = { ...result, content: [{ type: 'text', text: `Account: ${profile}` }, ...result.content] };
+  return result;
+}
+
 const server = new Server(
-  { name: 'slack-mcp', version: '0.1.0' },
-  { capabilities: { tools: {} } },
+  { name: 'slack', version: '0.1.0' },
+  { capabilities: { tools: { listChanged: true } } },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsForMode() }));
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
-  const { name, arguments: args = {} } = req.params;
-  try {
-    if (name === 'slack_send') return await handleSend(args);
-    if (name === 'slack_edit') return await handleEdit(args);
-    if (name === 'slack_history') return await handleHistory(args);
-    if (name === 'slack_mark_read') return await handleMarkRead(args);
-    if (name === 'slack_listen_instructions') return handleListenInstructions(args);
-    if (name === 'slack_file_download') return await handleFileDownload(args);
-    if (name === 'slack_resolve') return await handleResolve(args);
-    if (name === 'slack_search') return await handleSearch(args);
-    if (name === 'slack_delete') return await handleDelete(args);
-    if (name === 'slack_scheduled') return await handleScheduled(args);
-    if (name === 'slack_unreads') return await handleUnreads(args);
-    if (name === 'slack_set_status') return await handleSetStatus(args);
-    return errorResult(`unknown tool: ${name}`);
-  } catch (err) {
-    return errorResult(formatSlackError(err));
-  }
-});
+server.setRequestHandler(CallToolRequestSchema, async (req) => callTool(req.params.name, req.params.arguments));
 
 function ok(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
@@ -715,7 +795,8 @@ function checkFormat(format) {
     : `format must be "mrkdwn" or "markdown" (got ${JSON.stringify(format)})`;
 }
 
-async function handleSend(args) {
+async function handleSend(args, a) {
+  const { slack, bot } = a;
   const { target, text, file_paths, thread_ts, agent_signature, as = 'auto', format, reply_broadcast, unfurl, post_at, visible_to, buttons, form, replies, poll_layout, poll_note } = args;
   if (!isValidTarget(target)) {
     return errorResult('target is required (string or non-empty array of strings)');
@@ -769,7 +850,7 @@ async function handleSend(args) {
     return errorResult('either text or file_paths must be provided');
   }
 
-  const { resolution } = await resolveConversation(target);
+  const { resolution } = await a.resolveConversation(target);
   if (resolution.error) {
     return ok(resolution);
   }
@@ -779,7 +860,7 @@ async function handleSend(args) {
   // A person as the target resolves to the user's own DM with them, which the
   // bot isn't in, so "as bot" goes to the bot's DM with that person instead.
   const dmUser = resolution.type === 'user' ? resolution.user_id ?? resolution.user_ids?.[0] : null;
-  if (as === 'bot' && dmUser && dmUser !== (await botUserId())) {
+  if (as === 'bot' && dmUser && dmUser !== (await a.botUserId())) {
     try {
       channel_id = (await bot.conversations.open({ users: dmUser })).channel.id;
       display = `bot DM with ${resolution.display}`;
@@ -807,7 +888,7 @@ async function handleSend(args) {
     }
   }
   if (!sent) {
-    content = await userContent(text, agent_signature, options.markdown, controls.blocks);
+    content = await a.userContent(text, agent_signature, options.markdown, controls.blocks);
     sent = { ...(await post(slack, { channel_id, content, files, ...options })), posted_as: 'user' };
   }
   const resolved_target = { type: resolution.type, display };
@@ -827,7 +908,7 @@ async function handleSend(args) {
     let form_error;
     if (controls.blocks.length > 0) {
       try {
-        recordEphemeralForm({ message_ts: sent.message_ts, channel: channel_id, text: content.text, blocks: content.blocks });
+        recordEphemeralForm({ message_ts: sent.message_ts, channel: channel_id, text: content.text, blocks: content.blocks }, undefined, a.profile);
       } catch (err) {
         form_error = `could not save the form, so a click won't replace it: ${err.message}`;
       }
@@ -843,17 +924,17 @@ async function handleSend(args) {
     });
   }
 
-  if (sent.ts) recordSend({ ts: sent.ts, channel: channel_id });
+  if (sent.ts) recordSend({ ts: sent.ts, channel: channel_id }, a.profile);
 
   return ok({
     channel_id,
     ts: sent.ts,
-    permalink: sent.ts ? buildPermalink(await workspaceUrl(), channel_id, sent.ts, thread_ts) : null,
+    permalink: sent.ts ? buildPermalink(await a.workspaceUrl(), channel_id, sent.ts, thread_ts) : null,
     file_ids: sent.file_ids,
     posted_as: sent.posted_as,
     ...(bot_error && { bot_error }),
     resolved_target,
-    reply_watch: replyWatch(channel_id),
+    reply_watch: replyWatch(channel_id, a.profile),
   });
 }
 
@@ -939,7 +1020,8 @@ async function resolveShareTs(client, fileId, channelId, threadTs, startedAt) {
 
 // Each token can only edit its own messages, so a bot failure retries as
 // the user, the same way slack_send does.
-async function handleEdit(args) {
+async function handleEdit(args, a) {
+  const { slack, bot } = a;
   const { channel_id, ts, text, agent_signature, format } = args;
   if (!channel_id || !ts || typeof text !== 'string') {
     return errorResult('channel_id, ts, and text are all required');
@@ -960,16 +1042,16 @@ async function handleEdit(args) {
   if (!res) {
     edited_as = 'user';
     try {
-      res = await slack.chat.update({ channel: channel_id, ts, ...(await userContent(text, agent_signature, markdown)) });
+      res = await slack.chat.update({ channel: channel_id, ts, ...(await a.userContent(text, agent_signature, markdown)) });
     } catch (err) {
       return errorResult(formatSlackError(err), bot_error ? { bot_error } : undefined);
     }
   }
-  if (res.ts && res.channel) recordSend({ ts: res.ts, channel: res.channel });
+  if (res.ts && res.channel) recordSend({ ts: res.ts, channel: res.channel }, a.profile);
   return ok({ channel_id: res.channel, ts: res.ts, edited_as });
 }
 
-async function handleHistory(args) {
+async function handleHistory(args, a) {
   const { target, limit, thread_ts, before_ts, after_ts, cursor } = args;
   if (!isValidTarget(target)) {
     return errorResult('target is required (string or non-empty array of strings)');
@@ -980,7 +1062,7 @@ async function handleHistory(args) {
   if (n < 1) n = 1;
   if (n > cap) n = cap;
 
-  const { resolution, reader } = await resolveConversation(target);
+  const { resolution, reader } = await a.resolveConversation(target);
   if (resolution.error) return ok(resolution);
   const channel_id = resolution.channel_id;
 
@@ -993,8 +1075,8 @@ async function handleHistory(args) {
     : await reader.conversations.history(params);
   const raw = res.messages ?? [];
 
-  const base = await workspaceUrl();
-  const messages = await Promise.all(raw.map((m) => shapeMessage(m, channel_id, base)));
+  const base = await a.workspaceUrl();
+  const messages = await Promise.all(raw.map((m) => shapeMessage(a.slack, m, channel_id, base)));
   return ok({
     channel_id,
     resolved_target: { type: resolution.type, display: resolution.display },
@@ -1004,7 +1086,8 @@ async function handleHistory(args) {
   });
 }
 
-async function handleMarkRead(args) {
+async function handleMarkRead(args, a) {
+  const { slack } = a;
   const { target, ts, thread_ts } = args;
   if (!isValidTarget(target)) {
     return errorResult('target is required (string or non-empty array of strings)');
@@ -1014,7 +1097,7 @@ async function handleMarkRead(args) {
     return errorResult(`thread_ts must be a Slack timestamp (got ${JSON.stringify(thread_ts)})`);
   }
 
-  const resolution = await resolveSendTarget(slack, await expandMe(target));
+  const resolution = await resolveSendTarget(slack, await a.expandMe(target));
   if (resolution.error) return ok(resolution);
   const channel_id = resolution.channel_id;
 
@@ -1022,7 +1105,7 @@ async function handleMarkRead(args) {
   return ok({ channel_id, resolved_target: { type: resolution.type, display: resolution.display }, ...result });
 }
 
-async function shapeMessage(m, channel_id, base) {
+async function shapeMessage(slack, m, channel_id, base) {
   const user = m.user ? await lookupUserName(slack, m.user) : null;
   const out = {
     ts: m.ts ?? null,
@@ -1059,14 +1142,14 @@ async function shapeMessage(m, channel_id, base) {
   return out;
 }
 
-async function handleListenInstructions(args = {}) {
+async function handleListenInstructions(args, a) {
+  const { profile } = a;
   // Re-establish the runtime tokens file before reporting (self-heals if
   // something removed it since startup).
-  const refreshed = ensureRuntimeTokens();
-  if (refreshed) RUNTIME_TOKENS_PATH = refreshed;
+  a.publishTokens();
   // Best-effort re-ensure of the singleton — bring it back up if it died
   // since server boot (e.g. after a network blip + crash).
-  const singletonStatus = await ensureSingleton().catch((err) => ({ error: err.message }));
+  const singletonStatus = await ensureSingleton({ profile }).catch((err) => ({ error: err.message }));
 
   const flags = args ?? {};
   const watch_self = flags.watch_self === true;
@@ -1074,27 +1157,27 @@ async function handleListenInstructions(args = {}) {
   const channel = typeof flags.channel === 'string' && flags.channel ? flags.channel : null;
   const thread = typeof flags.thread === 'string' && flags.thread ? flags.thread : null;
 
-  const tokensPath = runtimeTokensPath();
+  const tokensPath = runtimeTokensPath(profile);
   return ok({
-    monitor: buildMonitor({ watch_self, include_subtypes, channel, thread }),
+    monitor: buildMonitor({ watch_self, include_subtypes, channel, thread, profile }),
     stream_binary_path: STREAM_BINARY_PATH,
     stream_binary_exists: fs.existsSync(STREAM_BINARY_PATH),
     filters: { watch_self, include_subtypes, channel, thread },
     singleton: {
-      alive: singletonAlive(),
-      pid: singletonPid(),
-      heartbeat_age_ms: heartbeatAgeMs(),
-      events_file_path: eventsPath(),
-      events_file_present: fs.existsSync(eventsPath()),
-      log_path: listenerLogPath(),
+      alive: singletonAlive(profile),
+      pid: singletonPid(profile),
+      heartbeat_age_ms: heartbeatAgeMs(profile),
+      events_file_path: eventsPath(profile),
+      events_file_present: fs.existsSync(eventsPath(profile)),
+      log_path: listenerLogPath(profile),
       ensure_result: singletonStatus,
     },
     runtime_tokens_path: tokensPath,
-    runtime_tokens_file_present: !!RUNTIME_TOKENS_PATH && fs.existsSync(tokensPath),
-    recent_sends_path: recentSendsPath(),
+    runtime_tokens_file_present: fs.existsSync(tokensPath),
+    recent_sends_path: recentSendsPath(profile),
     recent_sends_ttl_ms: DEFAULT_TTL_MS,
     notes: [
-      'Architecture: one singleton listener daemon per machine owns the Slack Socket Mode connection and writes shaped events to events.jsonl. The Monitor command runs a per-agent stream binary that tails+filters that file. Each agent gets its own filtered stdout; the singleton is shared.',
+      'Architecture: one singleton listener daemon per machine (and per profile, when there are several) owns the Slack Socket Mode connection and writes shaped events to events.jsonl. The Monitor command runs a per-agent stream binary that tails+filters that file. Each agent gets its own filtered stdout; the singleton is shared.',
       'Echoes of our own slack_send / slack_edit posts (as the user or as the bot) are deduped at the singleton before they reach events.jsonl (TTL 5 min, match on (channel, ts)). You never see your own posts come back regardless of watch_self. Other posts by the bot count as is_self, like the user\'s.',
       'watch_self:true surfaces events authored by the token-holder (the human, when typing in Slack client on a channel/MPIM the Slack platform delivers events for). Note: self-typed DMs are platform-quirky in user-token Socket Mode — Slack may not deliver them depending on channel kind. The flag controls our filtering; it does not change what Slack delivers.',
       'include_subtypes:true surfaces edits, joins, bot_message, etc. Default drops them. File shares, thread broadcasts and /me messages from people always pass.',
@@ -1106,7 +1189,8 @@ async function handleListenInstructions(args = {}) {
   });
 }
 
-async function handleFileDownload(args) {
+async function handleFileDownload(args, a) {
+  const { slack, bot } = a;
   const { file_id, url, dest_path, overwrite } = args;
   if ((!file_id || typeof file_id !== 'string') && (!url || typeof url !== 'string')) {
     return errorResult('one of file_id or url is required');
@@ -1117,7 +1201,7 @@ async function handleFileDownload(args) {
   let mimetype = null;
   let infoSize = null;
 
-  let token = USER_TOKEN;
+  let token = a.userToken;
   if (file_id) {
     let info;
     try {
@@ -1126,7 +1210,7 @@ async function handleFileDownload(args) {
       // The user token can't see files shared only where the bot is, such as people's DMs with the bot.
       if (!bot || err.data?.error !== 'file_not_found') throw err;
       info = await bot.files.info({ file: file_id });
-      token = BOT_TOKEN;
+      token = a.botToken;
     }
     const f = info.file;
     if (!f) return errorResult(`files.info returned no file for id=${file_id}`);
@@ -1177,7 +1261,7 @@ async function handleFileDownload(args) {
   const get = (tok) => fetch(resolvedUrl, { headers: { Authorization: `Bearer ${tok}` }, redirect: 'follow' });
   let res = await get(token);
   if (!file_id && bot && (!res.ok || (res.headers.get('content-type') || '').includes('text/html'))) {
-    res = await get(BOT_TOKEN);
+    res = await get(a.botToken);
   }
   if (!res.ok) {
     return errorResult(`download failed: HTTP ${res.status} ${res.statusText} for ${resolvedUrl}`);
@@ -1205,7 +1289,8 @@ async function handleFileDownload(args) {
   });
 }
 
-async function handleResolve(args) {
+async function handleResolve(args, a) {
+  const { slack } = a;
   const { target, profile } = args;
   if (typeof target !== 'string' || target.length === 0) {
     return errorResult('target is required');
@@ -1215,11 +1300,11 @@ async function handleResolve(args) {
     if (r.error) return ok(r);
     return ok({ profile: await userInfo(slack, r.user_id) });
   }
-  const result = await searchTargets(slack, await expandMe(target));
+  const result = await searchTargets(slack, await a.expandMe(target));
   return ok(result);
 }
 
-async function handleSearch(args) {
+async function handleSearch(args, a) {
   const { query, content = 'messages', sort = 'score', sort_dir = 'desc', limit, page } = args;
   if (typeof query !== 'string' || !query.trim()) return errorResult('query is required');
   if (!['messages', 'files'].includes(content)) return errorResult(`content must be "messages" or "files" (got ${JSON.stringify(content)})`);
@@ -1227,27 +1312,11 @@ async function handleSearch(args) {
   if (!['desc', 'asc'].includes(sort_dir)) return errorResult(`sort_dir must be "desc" or "asc" (got ${JSON.stringify(sort_dir)})`);
   const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), SEARCH_MAX_LIMIT) : 20;
   const p = typeof page === 'number' && Number.isFinite(page) ? Math.max(Math.floor(page), 1) : 1;
-  return ok(await searchSlack(slack, { query: query.trim(), content, sort, sort_dir, limit: n, page: p }));
+  return ok(await searchSlack(a.slack, { query: query.trim(), content, sort, sort_dir, limit: n, page: p }));
 }
 
-const labelCache = new Map();
-// A conversation's name for people, from whichever token can see it.
-async function conversationLabel(channel_id) {
-  if (labelCache.has(channel_id)) return labelCache.get(channel_id);
-  for (const client of [slack, bot].filter(Boolean)) {
-    try {
-      const { channel } = await client.conversations.info({ channel: channel_id });
-      const label = await conversationDisplay(channel, (id) => lookupUserName(slack, id));
-      labelCache.set(channel_id, label);
-      return label;
-    } catch {
-      // try the next token
-    }
-  }
-  return channel_id;
-}
-
-async function handleDelete(args) {
+async function handleDelete(args, a) {
+  const { slack, bot } = a;
   const { channel_id, ts, scheduled_message_id } = args;
   if (typeof channel_id !== 'string' || !channel_id) return errorResult('channel_id is required');
   if ((ts === undefined) === (scheduled_message_id === undefined)) {
@@ -1258,7 +1327,7 @@ async function handleDelete(args) {
     return errorResult('scheduled_message_id must be a non-empty string');
   }
 
-  const where = await conversationLabel(channel_id);
+  const where = await a.conversationLabel(channel_id);
   const [action, label] = ts ? ['delete', `message ${ts} in ${where}`] : ['cancel', `scheduled message ${scheduled_message_id} in ${where}`];
   const auth = verifyAuthorization(action, label);
   if (!auth.authorized) return errorResult(refusal(action, label, auth), { required_phrase: auth.requiredPhrase });
@@ -1286,29 +1355,31 @@ async function handleDelete(args) {
   return ok({ channel_id, ...(ts ? { ts } : { scheduled_message_id }), conversation: where, deleted_as });
 }
 
-async function handleScheduled(args) {
+async function handleScheduled(args, a) {
+  const { slack, bot } = a;
   const { target } = args;
   let channel;
   if (target !== undefined) {
     if (!isValidTarget(target)) return errorResult('target must be a string or non-empty array of strings');
-    const { resolution } = await resolveConversation(target);
+    const { resolution } = await a.resolveConversation(target);
     if (resolution.error) return ok(resolution);
     channel = resolution.channel_id;
   }
   const sources = [...(bot ? [{ client: bot, as: 'bot' }] : []), { client: slack, as: 'user' }];
   const scheduled = await listScheduled(sources, { channel });
-  for (const m of scheduled) m.channel = await conversationLabel(m.channel_id);
+  for (const m of scheduled) m.channel = await a.conversationLabel(m.channel_id);
   return ok({ scheduled });
 }
 
-async function handleUnreads(args) {
+async function handleUnreads(args, a) {
+  const { slack } = a;
   const { days = DEFAULT_DAYS, include_muted = false } = args;
   if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0 || days > MAX_DAYS) {
     return errorResult(`days must be a number above 0 and at most ${MAX_DAYS} (got ${JSON.stringify(days)})`);
   }
   return ok(
     await findUnreads(slack, {
-      selfId: await selfUserId(),
+      selfId: await a.selfUserId(),
       lookupName: (id) => lookupUserName(slack, id),
       days,
       includeMuted: include_muted === true,
@@ -1316,7 +1387,7 @@ async function handleUnreads(args) {
   );
 }
 
-async function handleSetStatus(args) {
+async function handleSetStatus(args, a) {
   const { status_text, status_emoji, status_expiration, presence, dnd_minutes } = args;
   if ([status_text, status_emoji, status_expiration, presence, dnd_minutes].every((v) => v === undefined)) {
     return errorResult('pass at least one of status_text, status_emoji, status_expiration, presence or dnd_minutes');
@@ -1336,12 +1407,108 @@ async function handleSetStatus(args) {
   if (dnd_minutes !== undefined && (!Number.isInteger(dnd_minutes) || dnd_minutes < 0)) {
     return errorResult(`dnd_minutes must be a whole number of minutes, 0 or more (got ${JSON.stringify(dnd_minutes)})`);
   }
-  const res = await setOwnStatus(slack, { status_text, status_emoji, status_expiration: expiration, presence, dnd_minutes });
+  const res = await setOwnStatus(a.slack, { status_text, status_emoji, status_expiration: expiration, presence, dnd_minutes });
   if (res.errors && Object.keys(res).length === 1) return errorResult('nothing changed', { errors: res.errors });
   return ok(res);
 }
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+async function handleWhoami(_args, a) {
+  const me = await a.slack.auth.test();
+  const lines = [`User: @${me.user} (${me.user_id})`, `Workspace: ${me.team} (${me.team_id}), ${me.url}`];
+  if (a.bot) {
+    try {
+      const b = await a.bot.auth.test();
+      lines.push(`Bot: @${b.user} (${b.user_id}); sends and edits try it first`);
+    } catch (err) {
+      lines.push(`Bot: the bot token failed auth.test (${formatSlackError(err)}), so messages are sent as the user`);
+    }
+  } else {
+    lines.push('Bot: none, so every message is sent as the user');
+  }
+  lines.push(a.appToken ? 'App token: set, so the listener can connect' : `App token: none, so the listener can't start; ${missingTokenHelp('SLACK_APP_TOKEN', { profile: a.profile })}`);
+  lines.push(`Profile: ${a.profile}`);
+  return { content: [{ type: 'text', text: lines.join('\n') }] };
+}
+
+// Each mode change sends tools/list_changed, so the client fetches the new schemas.
+function refreshAccounts() {
+  const next = accountMode(process.env);
+  if (sameMode(next, mode)) return;
+  mode = next;
+  server.sendToolListChanged().catch((err) => console.error(`slack-mcp: list_changed failed: ${err.message}`));
+}
+
+function watchAccounts() {
+  if (mode.kind === 'single' && mode.pinned) return;
+  const dir = configDir(process.env);
+  let timer;
+  const changed = () => {
+    clearTimeout(timer);
+    timer = setTimeout(refreshAccounts, 200);
+  };
+  const watch = (target, onEvent) => {
+    try {
+      const w = fs.watch(target, (_event, f) => onEvent(f));
+      w.on('error', () => w.close());
+      w.unref();
+      return w;
+    } catch {
+      return undefined;
+    }
+  };
+  let dirWatcher = watch(dir, changed);
+  let poll;
+  // The parent's events re-attach the watch when the folder is created, or deleted and created again.
+  watch(path.dirname(dir), (f) => {
+    if (f !== path.basename(dir)) return;
+    dirWatcher?.close();
+    dirWatcher = watch(dir, changed);
+    // Bun 1.3.6 never reports events from a new watch on a path it watched before the folder was deleted, so also check every 2s.
+    if (!poll) {
+      poll = setInterval(refreshAccounts, 2000);
+      poll.unref();
+    }
+    changed();
+  });
+}
+
+// Bring up each profile's singleton Slack listener at server boot. Best-effort —
+// errors don't fail the server boot since the MCP-side tools (send/edit/
+// history/file_download/resolve) work without it. The listener daemon is
+// only required for the slack_listen_instructions consumer flow.
+function startListeners() {
+  for (const profile of mode.kind === 'single' ? [mode.profile] : mode.profiles) {
+    let a;
+    try {
+      a = getAccount(profile);
+    } catch (err) {
+      console.error(`slack-mcp: profile "${profile}" is not set up yet, so every tool call answers with the fix: ${err.message.split('\n')[0]}`);
+      continue;
+    }
+    if (!a.appToken) {
+      console.error(`slack-mcp: no SLACK_APP_TOKEN for the profile "${profile}", so its listener isn't started`);
+      continue;
+    }
+    ensureSingleton({ profile }).then((result) => {
+      if (result.error) {
+        console.error(`slack-mcp: singleton listener ensure failed (${profile}): ${result.error}`);
+      } else if (result.alreadyRunning) {
+        console.error(`slack-mcp: singleton listener alive (${profile}, pid=${result.pid}, heartbeat_age=${result.heartbeat_age_ms}ms)`);
+      } else if (result.spawned) {
+        console.error(`slack-mcp: spawned singleton listener (${profile}, pid=${result.pid})${result.warning ? ` warning=${result.warning}` : ''}`);
+      }
+    }).catch((err) => {
+      console.error(`slack-mcp: singleton ensure threw: ${err.message}`);
+    });
+  }
+}
+
+if (CLI_MODE) {
+  process.exit(await runCli(CLI_ARGS, { tools: toolsForMode(), call: callTool }));
+}
+
+startListeners();
+await server.connect(new StdioServerTransport());
+watchAccounts();
 // stderr ok; stdout is reserved for MCP framing.
-console.error(`slack-mcp: ready (${bot ? 'bot first, user fallback' : 'user-token mode'})`);
+console.error(`slack-mcp: ready (${mode.kind === 'multi' ? `profiles ${mode.profiles.join(', ')}, account parameter required` : `profile ${mode.profile}`})`);

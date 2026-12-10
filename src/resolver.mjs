@@ -12,23 +12,34 @@
 // Channel and user lists are refetched after LIST_TTL_MS, and sooner when a
 // name finds nothing (a channel created since the last fetch). Resolved
 // targets, DM IDs and per-user names are cached for the process lifetime.
+// Each Slack client has its own cache, so two workspaces in one process never
+// share a resolved ID.
 
 const LIST_TTL_MS = 10 * 60_000;
 const REFETCH_ON_MISS_AFTER_MS = 30_000;
 
-const CACHE = {
-  resolved: new Map(),    // input → { channel_id, type, ... }
-  channels: null,         // [{ id, name, is_private, is_im, is_mpim, is_archived, topic, purpose, num_members }]
-  channelsAt: 0,
-  users: null,            // [{ id, name, real_name, display_name, email, title, is_bot }]
-  usersAt: 0,
-  dms: new Map(),         // user_id → channel_id
-  userById: new Map(),    // user_id → { name, real_name, display_name, email }
-  selfUserId: null,       // string — cached auth.test().user_id
-};
+const caches = new WeakMap();
+function cacheFor(client) {
+  let cache = caches.get(client);
+  if (!cache) {
+    cache = {
+      resolved: new Map(),    // input → { channel_id, type, ... }
+      channels: null,         // [{ id, name, is_private, is_im, is_mpim, is_archived, topic, purpose, num_members }]
+      channelsAt: 0,
+      users: null,            // [{ id, name, real_name, display_name, email, title, is_bot }]
+      usersAt: 0,
+      dms: new Map(),         // user_id → channel_id
+      userById: new Map(),    // user_id → { name, real_name, display_name, email }
+      selfUserId: null,       // string — cached auth.test().user_id
+    };
+    caches.set(client, cache);
+  }
+  return cache;
+}
 
 // Lookup the authenticated user's own ID. Cached for process lifetime.
 async function getSelfUserId(client) {
+  const CACHE = cacheFor(client);
   if (CACHE.selfUserId) return CACHE.selfUserId;
   const res = await client.auth.test();
   CACHE.selfUserId = res.user_id ?? res.user ?? null;
@@ -39,6 +50,7 @@ async function getSelfUserId(client) {
 // already populated (resolver path), otherwise falls back to users.info and
 // caches by id. Never throws — returns nulls on failure.
 export async function lookupUserName(client, userId) {
+  const CACHE = cacheFor(client);
   if (!userId) return null;
   if (CACHE.userById.has(userId)) return CACHE.userById.get(userId);
   if (CACHE.users) {
@@ -67,13 +79,14 @@ export async function lookupUserName(client, userId) {
   }
 }
 
-function clearCachedResolution(input) {
-  CACHE.resolved.delete(input);
+function clearCachedResolution(client, input) {
+  cacheFor(client).resolved.delete(input);
 }
 
 const isFresh = (at, maxAge) => Date.now() - at < maxAge;
 
 async function listAllChannels(client, { maxAge = LIST_TTL_MS } = {}) {
+  const CACHE = cacheFor(client);
   if (CACHE.channels && isFresh(CACHE.channelsAt, maxAge)) return CACHE.channels;
   const out = [];
   let cursor;
@@ -106,6 +119,7 @@ async function listAllChannels(client, { maxAge = LIST_TTL_MS } = {}) {
 }
 
 async function listAllUsers(client, { maxAge = LIST_TTL_MS } = {}) {
+  const CACHE = cacheFor(client);
   if (CACHE.users && isFresh(CACHE.usersAt, maxAge)) return CACHE.users;
   const out = [];
   let cursor;
@@ -143,6 +157,7 @@ async function searchLists(client, { channels: wantChannels, users: wantUsers },
 }
 
 async function openDm(client, userId) {
+  const CACHE = cacheFor(client);
   if (CACHE.dms.has(userId)) return CACHE.dms.get(userId);
   const res = await client.conversations.open({ users: userId });
   const id = res.channel?.id;
@@ -247,6 +262,7 @@ function stripCandidateScores(list) {
 // Public: resolve a target. Returns { channel_id, type, display, ... } on hit,
 // or { error, input, candidates, hint, more_available? } on miss/ambiguity.
 export async function resolveTarget(client, rawInput) {
+  const CACHE = cacheFor(client);
   if (typeof rawInput !== 'string' || rawInput.length === 0) {
     return { error: 'no_match', input: String(rawInput ?? ''), candidates: [], hint: 'target must be a non-empty string' };
   }
@@ -389,6 +405,7 @@ export async function resolveTarget(client, rawInput) {
 }
 
 async function finalizeUserSearch(client, input, hits) {
+  const CACHE = cacheFor(client);
   if (hits.length === 1 && hits[0].score === 0) {
     const channel_id = await openDm(client, hits[0].target_id);
     const result = {
@@ -633,4 +650,4 @@ export async function resolveSendTarget(client, target) {
   };
 }
 
-export const __testing = { CACHE, clearCachedResolution };
+export const __testing = { cacheFor, clearCachedResolution };

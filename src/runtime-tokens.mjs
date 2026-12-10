@@ -3,7 +3,7 @@
 // stripped env). Tokens land in the user's runtime tmpfs, mode 0600 — see
 // README §Listener for the threat-model rationale.
 //
-// File layout:  $XDG_RUNTIME_DIR/slack-mcp/tokens.env
+// File layout:  $XDG_RUNTIME_DIR/slack-mcp/tokens.env (profiles/<name>/ for a named profile)
 // Fallback:     /tmp/slack-mcp-<uid>/tokens.env  (mkdir -m 0700)
 // Format:       dotenv-style KEY=value, one per line. Quotes/escapes not used
 //               (the server controls what's written; tokens are opaque ASCII).
@@ -15,12 +15,12 @@ import { runtimeDir } from './runtime-dir.mjs';
 
 const TOKEN_KEYS = ['SLACK_USER_TOKEN', 'SLACK_APP_TOKEN', 'SLACK_BOT_TOKEN'];
 
-export function runtimeTokensPath() {
-  return path.join(runtimeDir(), 'tokens.env');
+export function runtimeTokensPath(profile) {
+  return path.join(runtimeDir(profile), 'tokens.env');
 }
 
-export function writeTokens(tokens) {
-  const dir = runtimeDir();
+export function writeTokens(tokens, profile) {
+  const dir = runtimeDir(profile);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Force 0700 even if the dir pre-existed with looser perms.
   try { fs.chmodSync(dir, 0o700); } catch (_) { /* best effort */ }
@@ -34,7 +34,7 @@ export function writeTokens(tokens) {
   }
   const body = lines.join('\n') + '\n';
 
-  const target = runtimeTokensPath();
+  const target = runtimeTokensPath(profile);
   // Atomic-ish write: tmp file then rename. Mode is set on creation.
   const tmp = `${target}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, body, { mode: 0o600 });
@@ -44,8 +44,8 @@ export function writeTokens(tokens) {
   return target;
 }
 
-export function readTokens() {
-  const target = runtimeTokensPath();
+export function readTokens(profile) {
+  const target = runtimeTokensPath(profile);
   let raw;
   try {
     raw = fs.readFileSync(target, 'utf8');
@@ -65,6 +65,6 @@ export function readTokens() {
   return out;
 }
 
-export function removeTokens() {
-  try { fs.unlinkSync(runtimeTokensPath()); } catch (_) { /* best effort */ }
+export function removeTokens(profile) {
+  try { fs.unlinkSync(runtimeTokensPath(profile)); } catch (_) { /* best effort */ }
 }

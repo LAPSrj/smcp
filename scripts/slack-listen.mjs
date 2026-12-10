@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Singleton Slack Socket Mode listener. One daemon per machine + user
-// token. Owns the Socket Mode connection; writes shaped+enriched events
+// Singleton Slack Socket Mode listener. One daemon per machine and profile
+// (SLACK_PROFILE, else "default"). Owns the Socket Mode connection; writes shaped+enriched events
 // to events.jsonl for per-agent stream binaries (scripts/slack-listen-stream.mjs)
 // to tail and filter.
 //
@@ -22,9 +22,9 @@
 //   SLACK_APP_TOKEN   — xapp-… for the socket connection
 //   SLACK_BOT_TOKEN   — optional xoxb-…, only to recognize the bot's own posts
 //
-// Tokens are read from process.env, the repo .env, ~/.config/slack-mcp/,
-// then from $XDG_RUNTIME_DIR/.../tokens.env as a fallback (Monitor strips env
-// when spawning children).
+// Tokens are read from process.env, the *_FILE paths, the profile's files in
+// ~/.config/slack-mcp/, then from $XDG_RUNTIME_DIR/.../tokens.env as a
+// fallback (Monitor strips env when spawning children).
 
 import { SocketModeClient } from '@slack/socket-mode';
 import { WebClient } from '@slack/web-api';
@@ -51,8 +51,13 @@ import { findEphemeralForm } from '../src/ephemeral-forms.mjs';
 const EVENTS_ROTATE_BYTES = 5 * 1024 * 1024; // 5 MB
 const ECHO_RECHECK_MS = 6000;
 
-for (const [key, source] of Object.entries(loadConfig())) {
-  if (source !== 'env') console.error(`slack-listen: ${key} loaded from ${source}`);
+try {
+  for (const [key, source] of Object.entries(loadConfig())) {
+    if (source !== 'env') console.error(`slack-listen: ${key} loaded from ${source}`);
+  }
+} catch (err) {
+  console.error(`slack-listen: ${err.message}`);
+  process.exit(1);
 }
 
 let USER_TOKEN = process.env.SLACK_USER_TOKEN;
@@ -78,7 +83,7 @@ if (!USER_TOKEN || !APP_TOKEN || !BOT_TOKEN) {
 
 function diagnoseMissingToken(name) {
   return [
-    `slack-listen: ${name} is not set in env, the repo .env, its token file, or the runtime tokens file (${runtimeTokensPath()}).`,
+    `slack-listen: ${name} is not set in env, its token file, or the runtime tokens file (${runtimeTokensPath()}).`,
     `To fix: ${missingTokenHelp(name)}`,
   ].join(' ');
 }
