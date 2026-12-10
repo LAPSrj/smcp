@@ -347,6 +347,7 @@ error can see whether the file is where it expects.
 | `slack_listen_instructions` | Get the `Monitor` command for the event stream |
 | `slack_file_download` | Download a Slack file to disk |
 | `slack_resolve` | Find channels and people, or one person's profile |
+| `slack_channels` | List every channel with its topic and purpose |
 | `slack_search` | Search messages or files |
 | `slack_delete` | Delete a message or cancel a scheduled one, after you type the authorization sentence |
 | `slack_scheduled` | List scheduled messages |
@@ -678,6 +679,25 @@ not the bot DM), it returns that person's profile, including their local time
 now and presence (`active` / `away`). When the target matches several people,
 it returns the candidates instead.
 
+### `slack_channels`
+
+```ts
+slack_channels(
+  query?: string,               // keeps channels whose name, topic or purpose contains it
+  include_archived?: boolean,   // default true
+  limit?: number,               // default 200, capped at 1000
+  page?: number,                // default 1
+)
+  → { total, page, pages, channels: [{ id, name, is_private, is_archived, topic, purpose, num_members }] }
+```
+
+Lists the public and private channels from `conversations.list`, sorted by
+name, with archived channels included unless `include_archived` is false.
+Private channels show up only when you're a member. DMs and group DMs aren't
+listed, so use `slack_resolve` to find a person. It reads the same channel
+list `slack_resolve` uses, which the server fetches again after 10 minutes,
+so each CLI call fetches it once.
+
 ### `slack_search`
 
 ```ts
@@ -866,8 +886,8 @@ listener.
    - `mpim:write`         *(open MPIMs / group DMs — slack_send & slack_history when target is an array of users)*
    - `users:read`
    - `users:read.email`
-   - `channels:read`
-   - `groups:read`
+   - `channels:read`      *(finding channels by name, slack_resolve, slack_channels)*
+   - `groups:read`        *(the same for private channels)*
    - `mpim:read`
    - `im:read`
    - `channels:history`   *(slack_history on public channels)*
@@ -1016,6 +1036,7 @@ opens a group DM), and pass `buttons` and `form` as JSON.
 node src/server.mjs whoami
 node src/server.mjs slack_history --target "#general" --limit 5
 node src/server.mjs slack_search --query "deploy failed after:2026-11-01" --limit 10
+node src/server.mjs slack_channels --query design --no-include_archived
 node src/server.mjs slack_send --target @me --text "Build finished" --file_paths /tmp/report.pdf
 node src/server.mjs slack_send --target @me --text "Ship it?" --buttons '[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]'
 node src/server.mjs slack_unreads --account northwind            # with several profiles

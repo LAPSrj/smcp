@@ -429,6 +429,27 @@ async function finalizeUserSearch(client, input, hits) {
   };
 }
 
+export const CHANNELS_DEFAULT_LIMIT = 200;
+export const CHANNELS_MAX_LIMIT = 1000;
+
+// Public: the public and private channels, for slack_channels. query keeps the
+// channels whose name, topic or purpose contains it.
+export async function listChannels(client, { query = '', includeArchived = true, limit, page = 1 }) {
+  const needle = query.trim().replace(/^#/, '');
+  const channels = (await listAllChannels(client))
+    .filter((c) => !c.is_im && !c.is_mpim && c.name)
+    .filter((c) => includeArchived || !c.is_archived)
+    .filter((c) => !needle || bestScore(needle, [c.name, c.topic, c.purpose]) !== null)
+    .map(({ id, name, is_private, is_archived, topic, purpose, num_members }) => ({ id, name, is_private, is_archived, topic, purpose, num_members }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    total: channels.length,
+    page,
+    pages: Math.max(1, Math.ceil(channels.length / limit)),
+    channels: channels.slice((page - 1) * limit, page * limit),
+  };
+}
+
 // Public: full search engine, used by slack_resolve.
 export async function searchTargets(client, rawInput) {
   if (typeof rawInput !== 'string' || rawInput.length === 0) {

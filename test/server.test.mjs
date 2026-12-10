@@ -68,7 +68,7 @@ describe('MCP server', () => {
   it('starts without credentials and answers each call with the setup steps', async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 13);
+    assert.equal(tools.length, 14);
     assert.ok(tools.some((t) => t.name === 'whoami'));
     assert.equal(client.getServerVersion().name, 'slack');
     for (const name of ['whoami', 'slack_history']) {

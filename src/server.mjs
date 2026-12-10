@@ -20,7 +20,7 @@ import { WebClient } from '@slack/web-api';
 
 import { runCli } from './cli.mjs';
 import { SetupError, accountMode, configDir, missingTokenHelp, resolveTokens, sameMode, setupMessage, tokenFilePath } from './config.mjs';
-import { resolveSendTarget, resolveUserId, searchTargets, lookupUserName } from './resolver.mjs';
+import { listChannels, resolveSendTarget, resolveUserId, searchTargets, lookupUserName, CHANNELS_DEFAULT_LIMIT, CHANNELS_MAX_LIMIT } from './resolver.mjs';
 import { buildPermalink, conversationDisplay, listScheduled, parsePostAt, searchSlack, setOwnStatus, userInfo, SEARCH_MAX_LIMIT } from './messages.mjs';
 import { findUnreads, DEFAULT_DAYS, MAX_DAYS } from './unreads.mjs';
 import { refusal, verifyAuthorization } from './auth-guard.mjs';
@@ -568,6 +568,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'slack_channels',
+    description:
+      'List the public and private channels the human user can see, sorted by name, each with id, name, is_private, is_archived, topic, purpose and num_members. ' +
+      'Private channels are listed only when the user is a member. DMs and group DMs aren\'t included; find a person with slack_resolve. ' +
+      'query keeps the channels whose name, topic or purpose contains it (case-insensitive). Archived channels are included unless include_archived is false. ' +
+      'Returns { total, page, pages, channels }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text the name, topic or purpose must contain, e.g. "design".' },
+        include_archived: { type: 'boolean', description: 'Include archived channels. Default true.' },
+        limit: { type: 'number', description: `Channels per page. Default ${CHANNELS_DEFAULT_LIMIT}, capped at ${CHANNELS_MAX_LIMIT}.` },
+        page: { type: 'number', description: 'Page number, starting at 1. The result says how many pages there are.' },
+      },
+    },
+  },
+  {
     name: 'slack_search',
     description:
       'Search messages or files in every conversation the human user can see (public and private channels, DMs, group DMs), with their user token. ' +
@@ -706,6 +723,7 @@ const HANDLERS = {
   slack_listen_instructions: handleListenInstructions,
   slack_file_download: handleFileDownload,
   slack_resolve: handleResolve,
+  slack_channels: handleChannels,
   slack_search: handleSearch,
   slack_delete: handleDelete,
   slack_scheduled: handleScheduled,
@@ -1302,6 +1320,15 @@ async function handleResolve(args, a) {
   }
   const result = await searchTargets(slack, await a.expandMe(target));
   return ok(result);
+}
+
+async function handleChannels(args, a) {
+  const { query = '', include_archived = true, limit, page } = args;
+  if (typeof query !== 'string') return errorResult(`query must be a string (got ${JSON.stringify(query)})`);
+  if (typeof include_archived !== 'boolean') return errorResult(`include_archived must be true or false (got ${JSON.stringify(include_archived)})`);
+  const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), CHANNELS_MAX_LIMIT) : CHANNELS_DEFAULT_LIMIT;
+  const p = typeof page === 'number' && Number.isFinite(page) ? Math.max(Math.floor(page), 1) : 1;
+  return ok(await listChannels(a.slack, { query, includeArchived: include_archived, limit: n, page: p }));
 }
 
 async function handleSearch(args, a) {

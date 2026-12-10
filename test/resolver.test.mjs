@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 
-import { __testing, resolveTarget, resolveUserId, searchTargets } from '../src/resolver.mjs';
+import { __testing, listChannels, resolveTarget, resolveUserId, searchTargets } from '../src/resolver.mjs';
 
 const { cacheFor } = __testing;
 
@@ -133,5 +133,52 @@ describe('caches per client', () => {
     const b = fakeSlack({ channels: [channel('C2', 'general')] });
     assert.equal((await resolveTarget(a, '#general')).channel_id, 'C1');
     assert.equal((await resolveTarget(b, '#general')).channel_id, 'C2');
+  });
+});
+
+describe('listChannels', () => {
+  const channels = [
+    channel('C3', 'zeta', { purpose: { value: 'Northwind website build' } }),
+    channel('C1', 'acme-pm', { topic: { value: 'Weekly sync' }, num_members: 4 }),
+    channel('C2', 'old-client', { is_archived: true }),
+    channel('G1', 'acme-internal', { is_private: true }),
+    { id: 'D1', is_im: true, user: 'U1' },
+    channel('G2', 'mpdm-pat--sam-1', { is_mpim: true }),
+  ];
+  const all = { limit: 200 };
+
+  it('lists public and private channels by name, without DMs or group DMs', async () => {
+    const res = await listChannels(fakeSlack({ channels }), all);
+    assert.deepEqual(res.channels.map((c) => c.id), ['G1', 'C1', 'C2', 'C3']);
+    assert.deepEqual(res.channels[1], {
+      id: 'C1', name: 'acme-pm', is_private: false, is_archived: false, topic: 'Weekly sync', purpose: null, num_members: 4,
+    });
+    assert.equal(res.total, 4);
+  });
+
+  it('leaves out archived channels when includeArchived is false', async () => {
+    const res = await listChannels(fakeSlack({ channels }), { ...all, includeArchived: false });
+    assert.ok(!res.channels.some((c) => c.id === 'C2'));
+    assert.equal(res.total, 3);
+  });
+
+  it('keeps channels whose name, topic or purpose contains the query, ignoring case and a leading #', async () => {
+    const slack = fakeSlack({ channels });
+    assert.deepEqual((await listChannels(slack, { ...all, query: '#ACME' })).channels.map((c) => c.id), ['G1', 'C1']);
+    assert.deepEqual((await listChannels(slack, { ...all, query: 'weekly' })).channels.map((c) => c.id), ['C1']);
+    assert.deepEqual((await listChannels(slack, { ...all, query: 'northwind' })).channels.map((c) => c.id), ['C3']);
+  });
+
+  it('pages the list', async () => {
+    const slack = fakeSlack({ channels });
+    const first = await listChannels(slack, { limit: 3, page: 1 });
+    const second = await listChannels(slack, { limit: 3, page: 2 });
+    assert.deepEqual([first.total, first.page, first.pages], [4, 1, 2]);
+    assert.deepEqual(second.channels.map((c) => c.id), ['C3']);
+  });
+
+  it('reports one empty page when nothing matches', async () => {
+    const res = await listChannels(fakeSlack({ channels }), { ...all, query: 'missing' });
+    assert.deepEqual(res, { total: 0, page: 1, pages: 1, channels: [] });
   });
 });
